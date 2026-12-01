@@ -1,99 +1,160 @@
-
 import express from "express";
-
 import {
-  approveUser,
-  rejectUser,
-  searchUser,
-  suspendUser,
-  unsuspendUser,
-  unrejectUser,
-  userPending,
+  getSellerTemplate,
+  upsertSellerTemplate,
+  deleteSellerTemplate,
+  sellerApply,
+  getAllUser,
+  approveSellerApplication,
+  suspendSellerApplication,
+  unsuspendSellerApplication,
+  rejectSellerApplication,
+  unrejectSellerApplication,
+  getSellerApplicationById,
   getMyProfile,
-  userProfile,
-  becomeSeller,
+  getMySellerApplication,
+  updateMySellerLocation,
+  updateMyProfile,
+  updateMyAvatar,
+  changeMyPassword,
+  addAddress,
+  updateAddress,
+  setDefaultAddress,
+  deleteAddress,
 } from "../controller/userController.js";
-
-import { verifiveToken } from "../middleware/verifyToken.js";
-import { authorizeRoles } from "../middleware/catchByRole.js";
-import upload from "../middleware/multer.js";
-
-const UserRouter = express.Router();
+import { verifyToken } from "../middleware/verifyToken.js";
+import authorizeRoles from "../middleware/roleVerify.js";
+import upload from "../middleware/upload.js";
 
 
-UserRouter.get(
-  "/search",
-  verifiveToken,
+const userRoute = express.Router();
+
+userRoute.get("/seller-template", verifyToken, getSellerTemplate);
+userRoute.post(
+  "/seller-template",
+  verifyToken,
   authorizeRoles("admin"),
-  searchUser
+  upload.single("report"),
+  upsertSellerTemplate
+);
+userRoute.delete(
+  "/seller-template",
+  verifyToken,
+  authorizeRoles("admin"),
+  deleteSellerTemplate
 );
 
-UserRouter.get(
-  "/pending",
-  verifiveToken,
-  authorizeRoles("admin"),
-  userPending
+userRoute.post(
+  "/sellerApply",
+  verifyToken,
+  authorizeRoles("customer"),
+  upload.single("report"),
+  sellerApply
 );
 
-UserRouter.put(
-  "/:id/approve",
-  verifiveToken,
-  authorizeRoles("admin"),
-  approveUser
-);
-
-UserRouter.put(
-  "/:id/suspend",
-  verifiveToken,
-  authorizeRoles("admin"),
-  suspendUser
-);
-
-UserRouter.put(
-  "/:id/unsuspend",
-  verifiveToken,
-  authorizeRoles("admin"),
-  unsuspendUser
-);
-
-UserRouter.put(
-  "/:id/reject",
-  verifiveToken,
-  authorizeRoles("admin"),
-  rejectUser
-);
-
-UserRouter.put(
-  "/:id/unreject",
-  verifiveToken,
-  authorizeRoles("admin"),
-  unrejectUser
-);
-
-
-UserRouter.get(
-  "/profile",
-  verifiveToken,
-  authorizeRoles("customer", "seller", "admin"),
+userRoute.get(
+  "/me",
+  verifyToken,
+  authorizeRoles("admin", "seller", "customer"),
   getMyProfile
 );
-
-UserRouter.patch(
-  "/profile",
-  verifiveToken,
-  authorizeRoles("customer", "seller", "admin"),
-  userProfile
+userRoute.get(
+  "/me/seller-application",
+  verifyToken,
+  authorizeRoles("seller"),
+  getMySellerApplication
+);
+userRoute.patch(
+  "/me/seller-location",
+  verifyToken,
+  authorizeRoles("seller"),
+  updateMySellerLocation
+);
+userRoute.patch(
+  "/me",
+  verifyToken,
+  authorizeRoles("admin", "seller", "customer"),
+  updateMyProfile
+);
+userRoute.patch(
+  "/me/avatar",
+  verifyToken,
+  authorizeRoles("admin", "seller", "customer"),
+  upload.single("avatar"),
+  updateMyAvatar
+);
+userRoute.patch(
+  "/me/password",
+  verifyToken,
+  authorizeRoles("admin", "seller", "customer"),
+  changeMyPassword
 );
 
-UserRouter.post(
-  "/become-seller",
-  verifiveToken,
-  authorizeRoles("customer"),
-  upload.fields([
-    { name: "avatar", maxCount: 1 },
-    { name: "idCardPhoto", maxCount: 1 },
-  ]),
-  becomeSeller
+userRoute.post(
+  "/me/addresses",
+  verifyToken,
+  authorizeRoles("admin", "seller", "customer"),
+  addAddress
+);
+userRoute.patch(
+  "/me/addresses/:addressId",
+  verifyToken,
+  authorizeRoles("admin", "seller", "customer"),
+  updateAddress
+);
+userRoute.patch(
+  "/me/addresses/:addressId/default",
+  verifyToken,
+  authorizeRoles("admin", "seller", "customer"),
+  setDefaultAddress
+);
+userRoute.delete(
+  "/me/addresses/:addressId",
+  verifyToken,
+  authorizeRoles("admin", "seller", "customer"),
+  deleteAddress
 );
 
-export default UserRouter;
+
+userRoute.get("/getAllUser", verifyToken, authorizeRoles("admin"), getAllUser);
+
+userRoute.post(
+  "/:id/approve",
+  verifyToken,
+  authorizeRoles("admin"),
+  approveSellerApplication
+);
+userRoute.post(
+  "/:id/reject",
+  verifyToken,
+  authorizeRoles("admin"),
+  rejectSellerApplication
+);
+userRoute.patch(
+  "/:id/unreject",
+  verifyToken,
+  authorizeRoles("admin"),
+  unrejectSellerApplication
+);
+userRoute.patch(
+  "/:id/suspend",
+  verifyToken,
+  authorizeRoles("admin"),
+  suspendSellerApplication
+);
+userRoute.patch(
+  "/:id/unsuspend",
+  verifyToken,
+  authorizeRoles("admin"),
+  unsuspendSellerApplication
+);
+
+
+userRoute.get(
+  "/:id",
+  verifyToken,
+  authorizeRoles("admin"),
+  getSellerApplicationById
+);
+
+export default userRoute;

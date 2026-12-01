@@ -1,42 +1,53 @@
 
 import express from "express";
 
-import {
-  createAttribute,
-  getAllAttributes,
-  getSellerAttributes,
-  getAttributeById,
-  updateAttribute,
-  deleteAttribute,
-} from "../controller/attributeController.js";
-import { verifiveToken } from "../middleware/verifyToken.js";
-import { authorizeRoles } from "../middleware/catchByRole.js";
-import { requireApprovedSeller } from "../middleware/requireApprovedSeller.js";
+import { createAttribute, getAttributeById, getAttributes, restoreAttribute, softDeleteAttribute, updateAttribute } from "../controller/attributeController.js";
+import { verifyToken } from "../middleware/verifyToken.js";
+import authorizeRoles from "../middleware/roleVerify.js";
 
 
 
 
-const AttributeRouter = express.Router();
-
-AttributeRouter.get(
-  "/seller",
-  verifiveToken,
-  authorizeRoles("seller"),
-  requireApprovedSeller,
-  getSellerAttributes
+const attributeRoute = express.Router();
+attributeRoute.post(
+  "/create",
+  verifyToken,
+  authorizeRoles("admin"),
+  createAttribute
 );
 
-AttributeRouter.use(verifiveToken, authorizeRoles("admin"));
+attributeRoute.get(
+  "/",
+  verifyToken,
+  authorizeRoles("admin"),
+  getAttributes
+);
 
-AttributeRouter
-  .route("/")
-  .post(createAttribute)
-  .get(getAllAttributes);
+attributeRoute.get(
+  "/:id",
+  verifyToken,
+  authorizeRoles("admin"),
+  getAttributeById
+);
 
-AttributeRouter
-  .route("/:id")
-  .get(getAttributeById)
-  .put(updateAttribute)
-  .delete(deleteAttribute);
+attributeRoute.put(
+  "/update/:id",
+  verifyToken,
+  authorizeRoles("admin"),
+  updateAttribute
+);
 
-export default AttributeRouter;
+attributeRoute.delete(
+  "/delete/:id",
+  verifyToken,
+  authorizeRoles("admin"),
+  softDeleteAttribute
+);
+
+attributeRoute.patch(
+  "/restore/:id",
+  verifyToken,
+  authorizeRoles("admin"),
+  restoreAttribute
+);
+export default attributeRoute;

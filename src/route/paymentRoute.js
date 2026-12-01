@@ -1,23 +1,22 @@
 import express from "express";
+
 import {
-  checkPayWayPaymentStatus,
-  createPayWayPayment,
+  generateKhqrPayment,
+  checkKhqrPayment,
+  getAllPaymentsAdmin,
+  markCustomerRefunded,
+  markSellerPaid,
 } from "../controller/paymentController.js";
-import { verifiveToken } from "../middleware/verifyToken.js";
-import { authorizeRoles } from "../middleware/catchByRole.js";
+import { verifyToken } from "../middleware/verifyToken.js";
+import authorizeRoles from "../middleware/roleVerify.js";
 
-const paymentRouter = express.Router();
-const allowCheckoutRoles = [verifiveToken, authorizeRoles("customer", "seller")];
+const paymentRoute = express.Router();
 
-paymentRouter.post(
-  "/orders/:orderId/payway",
-  ...allowCheckoutRoles,
-  createPayWayPayment
-);
-paymentRouter.post(
-  "/check-status",
-  ...allowCheckoutRoles,
-  checkPayWayPaymentStatus
-);
+paymentRoute.post("/khqr/:orderId", verifyToken, authorizeRoles("customer"), generateKhqrPayment);
+paymentRoute.get("/khqr/:orderId/check", verifyToken, authorizeRoles("customer"), checkKhqrPayment);
 
-export default paymentRouter;
+paymentRoute.get("/admin-payments", verifyToken, authorizeRoles("admin"), getAllPaymentsAdmin);
+paymentRoute.patch("/admin/:orderId/refund", verifyToken, authorizeRoles("admin"), markCustomerRefunded);
+paymentRoute.patch("/admin/:orderId/payout", verifyToken, authorizeRoles("admin"), markSellerPaid);
+
+export default paymentRoute;

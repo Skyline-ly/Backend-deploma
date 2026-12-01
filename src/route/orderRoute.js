@@ -1,91 +1,61 @@
-
 import express from "express";
-
-import {
-  createOrder,
+import { verifyToken } from "../middleware/verifyToken.js";
+import authorizeRoles from "../middleware/roleVerify.js";
+import upload from "../middleware/upload.js";
+import { adminCancelOrder ,
+  createOrderFromCart,
   getMyOrders,
-  getOrderById,
-  getAdminOrders,
+  cancelMyOrder,
   getSellerOrders,
-  getSellerSales,
   updateOrderStatus,
-  cancelOrder,
-  getOrderStatusOptions,
-} from "../controller/orderContoller.js";
-import { verifiveToken } from "../middleware/verifyToken.js";
-import { authorizeRoles } from "../middleware/catchByRole.js";
-import { requireApprovedSeller } from "../middleware/requireApprovedSeller.js";
-
-
+  getAdminOrders,} from "../controller/orderContoller.js";
 
 const orderRoute = express.Router();
 
 orderRoute.post(
-  "/",
-  verifiveToken,
-  authorizeRoles("customer", "seller"),
-  createOrder
+  "/from-cart",
+  verifyToken,
+  authorizeRoles("customer"),
+  createOrderFromCart
+);
+orderRoute.get(
+  "/my-orders",
+  verifyToken,
+  authorizeRoles("customer"),
+  getMyOrders
+);
+orderRoute.patch(
+  "/:orderId/cancel",
+  verifyToken,
+  authorizeRoles("customer"),
+  cancelMyOrder
 );
 
 orderRoute.get(
-  "/admin/all",
-  verifiveToken,
+  "/seller-orders",
+  verifyToken,
+  authorizeRoles("seller"),
+  getSellerOrders
+);
+orderRoute.patch(
+  "/:orderId/status",
+  verifyToken,
+  authorizeRoles("seller"),
+  upload.single("proofImage"),
+  updateOrderStatus
+);
+
+orderRoute.get(
+  "/admin-orders",
+  verifyToken,
   authorizeRoles("admin"),
   getAdminOrders
 );
-
-orderRoute.get(
-  "/status-options",
-  verifiveToken,
-  authorizeRoles("customer", "seller", "admin"),
-  getOrderStatusOptions
-);
-
-orderRoute.get(
-  "/my",
-  verifiveToken,
-  authorizeRoles("customer", "seller"),
-  getMyOrders
-);
-
 orderRoute.patch(
-  "/:id/cancel",
-  verifiveToken,
-  authorizeRoles("customer", "seller"),
-  cancelOrder
-);
-
-orderRoute.get(
-  "/seller/sales",
-  verifiveToken,
-  authorizeRoles("seller"),
-  requireApprovedSeller,
-  getSellerSales
-);
-
-orderRoute.get(
-  "/seller",
-  verifiveToken,
-  authorizeRoles("seller"),
-  requireApprovedSeller,
-  getSellerOrders
-);
-
-
-orderRoute.get(
-  "/:id",
-  verifiveToken,
-  authorizeRoles("customer", "seller", "admin"),
-  getOrderById
-);
-
-
-orderRoute.patch(
-  "/:id/status",
-  verifiveToken,
-  authorizeRoles("seller"),
-  requireApprovedSeller,
-  updateOrderStatus
+  "/admin/:orderId/cancel",
+  verifyToken,
+  authorizeRoles("admin"),
+  adminCancelOrder
 );
 
 export default orderRoute;

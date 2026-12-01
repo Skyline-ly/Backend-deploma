@@ -1,25 +1,39 @@
-import express from "express"
-import { verifiveToken } from "../middleware/verifyToken.js"
-import { createCategory, deleteCategory, getCategory, getCategoryById, updateCategory,getAdminCategories,restoreCategory } from "../controller/categoryController.js"
-import { authorizeRoles } from "../middleware/catchByRole.js"
-import upload from "../middleware/multer.js"
+import express from "express";
+
+import {
+  createCategory,
+  updateCategory,
+  getCategoryByIdAdmin,
+  getCategoryByIdUser,
+  softDelete,
+  restoreCategory,
+  hardDelete,
+  getAllCategories,
+} from "../controller/categoryController.js";
+import { verifyToken } from "../middleware/verifyToken.js";
+import authorizeRoles from "../middleware/roleVerify.js";
+import upload from "../middleware/upload.js";
 
 
 
-const CategoryRouter=express.Router()
 
-CategoryRouter.get('/',getCategory)
-CategoryRouter.get('/admin/all',verifiveToken,authorizeRoles('admin'),getAdminCategories)
+const categoryRoute = express.Router();
 
-CategoryRouter.get('/:id',getCategoryById)
 
- CategoryRouter.post('/create',verifiveToken,authorizeRoles('admin'),upload.single('image')
-,createCategory)
+categoryRoute.get("/getAllCategory",getAllCategories );
 
-CategoryRouter.put('/:id/update',verifiveToken,authorizeRoles('admin'),upload.single('image'),updateCategory)
+categoryRoute.get("/:id", getCategoryByIdUser);
 
-CategoryRouter.delete('/:id/delete',verifiveToken,authorizeRoles('admin'),deleteCategory)
+categoryRoute.post("/create", verifyToken,authorizeRoles("admin") ,upload.single("image"), createCategory);
 
-CategoryRouter.patch('/:id/restore',verifiveToken,authorizeRoles('admin'),restoreCategory)
+categoryRoute.put("/:id/update",verifyToken,authorizeRoles("admin"), upload.single("image"), updateCategory);
 
-export default CategoryRouter
+categoryRoute.get("/admin/:id",verifyToken,authorizeRoles('admin') ,getCategoryByIdAdmin);
+
+categoryRoute.patch("/:id/soft-delete",verifyToken,authorizeRoles('admin'),  softDelete);
+
+categoryRoute.patch("/:id/restore",verifyToken,authorizeRoles('admin'), restoreCategory);
+
+ categoryRoute.post('/:id/delete',verifyToken,authorizeRoles("admin"),hardDelete)
+
+export default categoryRoute;

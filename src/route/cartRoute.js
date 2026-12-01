@@ -1,13 +1,24 @@
-import exppress from "express";
-import { verifiveToken } from "../middleware/verifyToken.js";
-import { authorizeRoles } from "../middleware/catchByRole.js";
-import { addCartItem, deleteCartItem, getCartItems ,updateCartItem } from "../controller/cartController.js";
-const CartRouter=exppress.Router()
+import express from "express";
 
-CartRouter.post('/add',verifiveToken,authorizeRoles('customer', 'seller'),addCartItem)
-CartRouter.get('/',verifiveToken,authorizeRoles('customer', 'seller'),getCartItems)
-CartRouter.delete('/:id/delete',verifiveToken,authorizeRoles('customer', 'seller'),deleteCartItem)
-CartRouter.put('/:id/update',verifiveToken,authorizeRoles('customer', 'seller'),updateCartItem)
+import {
+  getMyCart,
+  addToCart,
+  updateCartItem,
+  removeFromCart,
+  clearCart,
+} from "../controller/cartController.js";
+import { verifyToken } from "../middleware/verifyToken.js";
+import authorizeRoles from "../middleware/roleVerify.js";
 
 
-export default CartRouter
+
+const cartRoute = express.Router();
+
+
+cartRoute.get("/",verifyToken,authorizeRoles("customer"), getMyCart);
+cartRoute.post("/add",verifyToken,authorizeRoles("customer"),addToCart);
+cartRoute.patch("/item/:itemId", verifyToken,authorizeRoles("customer"),updateCartItem);
+cartRoute.delete("/item/:itemId", verifyToken, authorizeRoles("customer"),removeFromCart);
+cartRoute.delete("/clear", verifyToken,authorizeRoles("customer"), clearCart);
+
+export default cartRoute;
