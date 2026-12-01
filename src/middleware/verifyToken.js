@@ -1,26 +1,30 @@
-import jwt from 'jsonwebtoken'
+import jwt from "jsonwebtoken";
 
-export const verifiveToken = (req, res, next) => {
-    const authToken = req.headers.authorization
+export const verifyToken = (req, res, next) => {
+    const authHeader = req.headers.authorization;
 
-   
-    if (!authToken || !authToken.startsWith('Bearer ')) {
-        return res.status(401).json({ message: 'Access denied. No token provided.' })
+    if (!authHeader?.startsWith("Bearer ")) {
+        return res.status(401).json({
+            success: false,
+            message: "Unauthorized"
+        });
     }
 
-  
-    const token = authToken.split(' ')[1]
-    if (!token) {
-        return res.status(401).json({ message: 'Access denied. Token missing.' })
-    }
+    const token = authHeader.split(" ")[1];
 
     try {
-        const secretKey = process.env.JWT_SECRET
-        const decoded = jwt.verify(token, secretKey)
-        req.user = decoded
-        
-        next()
+        const decoded = jwt.verify(
+            token,
+            process.env.ACCESS_JWT
+        );
+
+        req.user = decoded;
+        next();
+
     } catch (error) {
-        return res.status(401).json({ message: 'Invalid or expired token.' })
+        return res.status(401).json({
+            success: false,
+            message: "Invalid or expired access token"
+        });
     }
-}
+};
