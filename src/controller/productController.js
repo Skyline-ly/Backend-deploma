@@ -1,884 +1,235 @@
 import asyncHandler from "express-async-handler";
 import mongoose from "mongoose";
-import { Product } from "../model/Product.js";
-import { applyCreatedAtRange, getCreatedAtRange } from "../utils/dateRange.js";
-import { Attribute } from "../model/Attribute.js";
-import { Subcategory } from "../model/Subcategory.js";
-import { User } from "../model/User.js";
-import { notifyAdmins } from "../service/notifications.js";
+import {
+  createSlug,
+  createCombinationKey,
+  generateCombinations,
+} from "../util/variantHelper.js";
+import ProductType from "../model/productType.js";
+import Product from "../model/product.js";
+import Brand from "../model/brand.js";
+import buildQuery, { buildDateRange, isAllowedSort } from "../util/query.js";
+import User from "../model/user.js";
 
-async function getApprovedSellerIds() {
-  return User.distinct("_id", {
-    role: "seller",
-    sellerStatus: "approved",
-    isActive: true,
-  });
-}
+const PRIVATE_FIELDS =
+  "-rejectionReason -reviewedBy -reviewedAt -pendingRevision";
 
-function parseJsonField(value, fieldName, fallback) {
-  if (value === undefined || value === "") return fallback;
-  if (typeof value !== "string") return value;
+const PUBLIC_STATUSES = ["approved", "published"];
+const LIVE_STATUSES = ["approved", "published"];
+const EDITABLE_FIRST_STATUSES = ["draft", "rejected"];
 
-  try {
-    return JSON.parse(value);
-  } catch {
-    const error = new Error(`${fieldName} must contain valid JSON`);
-    error.statusCode = 400;
-    throw error;
-  }
-}
+const isLive = (product) => LIVE_STATUSES.includes(product.status);
 
-function uploadedProductImages(files = []) {
-  return files.map((file) => ({
-    url: file.path,
-    publicId: file.filename,
-  }));
-}
+const isValidId = (id) => mongoose.isValidObjectId(id);
 
-function attachVariantImages(variants, variantInputs, files = [], existingVariants = []) {
-  const usedFileIndexes = new Set();
-  const variantsWithImages = [];
+const escapeRegex = (str) =>
+  String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-  for (const [index, variant] of variants.entries()) {
-    const input = variantInputs[index] || {};
-    const variantId = input.variantId || input._id;
-    const existingVariant = variantId
-      ? existingVariants.find(
-          (item) => item._id.toString() === String(variantId)
-        )
-      : null;
-    let image;
+const latestApp = (apps = []) => {
+  if (!apps?.length) return null;
+  return [...apps].sort(
+    (a, b) => new Date(b.createdAt) - new Date(a.createdAt)
+  )[0];
+};
 
-    if (input.imageFileIndex !== undefined && input.imageFileIndex !== "") {
-      const fileIndex = Number(input.imageFileIndex);
-      if (
-        !Number.isSafeInteger(fileIndex) ||
-        fileIndex < 0 ||
-        fileIndex >= files.length ||
-        usedFileIndexes.has(fileIndex)
-      ) {
-        return { error: "Each variant image must reference one uploaded image" };
-      }
-      usedFileIndexes.add(fileIndex);
-      image = files[fileIndex].path;
-    } else {
-      image = existingVariant?.image;
-    }
+const resolveBrandAndSpecs = async (brandId, rawSpecs) => {
+  let brand = null;
+  let brandName = "";
 
-    variantsWithImages.push({
-      ...variant,
-      ...(existingVariant ? { _id: existingVariant._id } : {}),
-      ...(image ? { image } : {}),
-    });
-  }
-
-  if (usedFileIndexes.size !== files.length) {
-    return { error: "An uploaded variant image was not assigned to a variant" };
-  }
-
-  return { variants: variantsWithImages };
-}
-
-function plainObject(value) {
-  return value instanceof Map ? Object.fromEntries(value) : value;
-}
-
-function normalizeAttributeValues(input, definitions, isVariant) {
-  const values = plainObject(input);
-  if (!values || typeof values !== "object" || Array.isArray(values)) {
-    return { error: "Product attributes must be an object" };
-  }
-
-  const allDefinitionsByIdentifier = new Map();
-  for (const definition of definitions) {
-    for (const identifier of [definition.key, definition.name, definition._id?.toString()]) {
-      if (identifier) {
-        allDefinitionsByIdentifier.set(identifier.trim().toLowerCase(), definition);
-      }
-    }
-  }
-  const relevantDefinitions = definitions.filter(
-    (definition) => definition.isVariant === isVariant
-  );
-  const definitionsByIdentifier = new Map();
-  for (const definition of relevantDefinitions) {
-    for (const identifier of [definition.key, definition.name, definition._id?.toString()]) {
-      if (identifier) {
-        definitionsByIdentifier.set(identifier.trim().toLowerCase(), definition);
-      }
-    }
-  }
-  const normalized = {};
-
-  for (const [key, value] of Object.entries(values)) {
-    const normalizedKey = key.trim().toLowerCase();
-    const definition = definitionsByIdentifier.get(normalizedKey);
-    if (!definition) {
-      const existingDefinition = allDefinitionsByIdentifier.get(normalizedKey);
-      if (existingDefinition) {
-        return {
-          error: `${existingDefinition.name} is not configured as a variant attribute for this subcategory`,
-        };
-      }
-      return { error: `Unknown ${isVariant ? "variant " : ""}attribute: ${key}` };
-    }
-
-    if (definition.inputType === "multiselect") {
-      const selectedValues = Array.isArray(value)
-        ? value
-        : typeof value === "string" && value
-          ? value.split(",").map((item) => item.trim())
-          : [];
-      if (selectedValues.some((item) => typeof item !== "string")) {
-        return { error: `${definition.name} must contain valid options` };
-      }
-      const cleanedValues = [...new Set(selectedValues.map((item) => item.trim()).filter(Boolean))];
-      if (
-        cleanedValues.some((item) => !definition.options.includes(item)) ||
-        (isVariant && cleanedValues.length > 1)
-      ) {
-        return {
-          error: `${definition.name} contains an invalid option`,
-        };
-      }
-      if (cleanedValues.length) normalized[definition.key] = cleanedValues.join(", ");
-      continue;
-    }
-
-    if (
-      typeof value !== "string" &&
-      typeof value !== "number" &&
-      typeof value !== "boolean"
-    ) {
-      return { error: `${definition.name} must be a single value` };
-    }
-
-    const normalizedValue = String(value).trim();
-    if (!normalizedValue) continue;
-
-    if (
-      definition.inputType === "select" &&
-      !definition.options.includes(normalizedValue)
-    ) {
-      return { error: `${definition.name} contains an invalid option` };
-    }
-    if (
-      definition.inputType === "boolean" &&
-      !["true", "false"].includes(normalizedValue)
-    ) {
-      return { error: `${definition.name} must be yes or no` };
-    }
-    if (
-      definition.inputType === "number" &&
-      !Number.isFinite(Number(normalizedValue))
-    ) {
-      return { error: `${definition.name} must be a valid number` };
-    }
-
-    normalized[definition.key] = normalizedValue;
-  }
-
-  for (const definition of relevantDefinitions) {
-    const value = normalized[definition.key];
-    if ((isVariant || definition.isRequired) && !value) {
-      return { error: `${definition.name} is required` };
+  if (brandId && isValidId(brandId)) {
+    const brandDoc = await Brand.findById(brandId).select("name");
+    if (brandDoc) {
+      brand = brandDoc._id;
+      brandName = brandDoc.name;
     }
   }
 
-  return { values: normalized };
-}
-
-async function normalizeProductConfiguration(subCategory, attributes, variants) {
-  const definitions = await Attribute.find({
-    subCategory,
-    isActive: true,
-  }).select("name key inputType options isRequired isVariant");
-  const normalizedAttributes = normalizeAttributeValues(
-    attributes,
-    definitions,
-    false
-  );
-  if (normalizedAttributes.error) return normalizedAttributes;
-
-  if (!Array.isArray(variants)) {
-    return { error: "Variants must be an array" };
-  }
-
-  const variantDefinitions = definitions.filter(
-    (definition) => definition.isVariant
-  );
-  if (variantDefinitions.length && !variants.length) {
-    return { error: "Add at least one product variant" };
-  }
-  if (!variantDefinitions.length && variants.length) {
-    return { error: "This subcategory does not have variant attributes" };
-  }
-
-  const seenSkus = new Set();
-  const seenCombinations = new Set();
-  const normalizedVariants = [];
-  for (const variant of variants) {
-    if (!variant || typeof variant !== "object" || Array.isArray(variant)) {
-      return { error: "Each variant must be an object" };
-    }
-
-    const normalizedVariantAttributes = normalizeAttributeValues(
-      variant.attributes || {},
-      definitions,
-      true
-    );
-    if (normalizedVariantAttributes.error) {
-      return normalizedVariantAttributes;
-    }
-
-    const price = Number(variant.price);
-    const stock = Number(variant.stock);
-    const sku = typeof variant.sku === "string" ? variant.sku.trim() : "";
-    if (!Number.isFinite(price) || price < 0) {
-      return { error: "Each variant needs a non-negative price" };
-    }
-    if (!Number.isSafeInteger(stock) || stock < 0) {
-      return { error: "Each variant needs a non-negative whole-number stock" };
-    }
-    if (!sku) return { error: "Each variant needs a SKU" };
-    const normalizedSku = sku.toLowerCase();
-    if (seenSkus.has(normalizedSku)) {
-      return { error: "Variant SKUs must be unique" };
-    }
-    seenSkus.add(normalizedSku);
-
-    const combination = JSON.stringify(
-      Object.entries(normalizedVariantAttributes.values).sort(([left], [right]) =>
-        left.localeCompare(right)
+  let specifications = [];
+  if (Array.isArray(rawSpecs)) {
+    specifications = rawSpecs
+      .filter(
+        (s) =>
+          s && String(s.label || "").trim() && String(s.value || "").trim()
       )
-    );
-    if (seenCombinations.has(combination)) {
-      return { error: "Each variant must have a unique attribute combination" };
-    }
-    seenCombinations.add(combination);
-
-    const normalizedVariant = {
-      attributes: normalizedVariantAttributes.values,
-      price,
-      stock,
-      sku,
-    };
-    if (variant.discountPrice !== "" && variant.discountPrice !== undefined) {
-      const discountPrice = Number(variant.discountPrice);
-      if (!Number.isFinite(discountPrice) || discountPrice < 0) {
-        return { error: "Variant discount prices cannot be negative" };
-      }
-      normalizedVariant.discountPrice = discountPrice;
-    }
-    normalizedVariants.push(normalizedVariant);
+      .map((s) => ({
+        label: String(s.label).trim(),
+        value: String(s.value).trim(),
+      }));
   }
+
+  return { brand, brandName, specifications };
+};
+
+const assertActiveForEdit = (product) => {
+  if (product.isActive === false && isLive(product)) {
+    const err = new Error(
+      "Product is deactivated. Activate it before making changes."
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+};
+
+const buildPendingBase = (product) => {
+  const prev =
+    product.pendingRevision?.toObject?.() || product.pendingRevision;
 
   return {
-    attributes: normalizedAttributes.values,
-    variants: normalizedVariants,
+    name: prev?.name ?? product.name,
+    description: prev?.description ?? product.description,
+    brand: prev?.brand ?? product.brand ?? null,
+    brandName: prev?.brandName ?? product.brandName ?? "",
+    specifications: prev?.specifications ?? product.specifications ?? [],
+    options: prev?.options ?? product.options,
+    variants: prev?.variants ?? product.variants,
+    status: "pending",
+    rejectionReason: undefined,
+    submittedAt: new Date(),
+    reviewedBy: undefined,
+    reviewedAt: undefined,
   };
-}
+};
+
+const getAttrId = (attr) => attr?._id || attr;
+
+const getOptionsSource = (product) =>
+  isLive(product) && product.pendingRevision?.options?.length
+    ? product.pendingRevision.options
+    : product.options || [];
+
+const calculatePriceRange = (variants = []) => {
+  const active = variants.filter((v) => v.isActive !== false);
+  if (!active.length) return { minPrice: undefined, maxPrice: undefined };
+  return {
+    minPrice: Math.min(...active.map((v) => v.price)),
+    maxPrice: Math.max(...active.map((v) => v.price)),
+  };
+};
+
+const buildCombinationKey = (combo = []) =>
+  createCombinationKey(
+    combo.map((c) => ({
+      attribute: getAttrId(c.attribute).toString(),
+      value: String(c.value ?? "").trim(),
+    }))
+  );
+
+const normalizeCombination = (combo = []) =>
+  combo.map((c) => ({
+    attribute: getAttrId(c.attribute),
+    value: String(c.value ?? "").trim(),
+    ...(c.optionValueId ? { optionValueId: c.optionValueId } : {}),
+  }));
+
+const validateProductOwnership = (productId, sellerId) =>
+  Product.findOne({
+    _id: productId,
+    seller: sellerId,
+    deletedAt: null,
+  });
 
 export const createProduct = asyncHandler(async (req, res) => {
   const {
     name,
     description,
-    basePrice,
-    discountPrice,
-    stock,
-    category,
-    subCategory,
-    brand,
-    attributes: attributesInput,
-    variants: variantsInput,
-    condition,
+    productType,
+    brand: brandId,
+    specifications: rawSpecs,
   } = req.body;
-  let attributes;
-  let variants;
+  const sellerId = req.user.id;
 
-  try {
-    attributes = parseJsonField(attributesInput, "Attributes", {});
-    variants = parseJsonField(variantsInput, "Variants", []);
-  } catch (error) {
-    return res.status(error.statusCode || 400).json({
-      success: false,
-      message: error.message,
-    });
-  }
-
-  if (req.body.images !== undefined) {
+  if (!name?.trim() || !productType) {
     return res.status(400).json({
       success: false,
-      message: "Upload product images as files using the images field",
+      message: "Name and productType are required",
     });
   }
 
-  if (!req.files?.images?.length) {
+  if (!isValidId(productType)) {
     return res.status(400).json({
       success: false,
-      message: "At least one product image file is required",
+      message: "Invalid product type ID",
     });
   }
 
-  const includesVariants = Array.isArray(variants) && variants.length > 0;
-  if (
-    !name ||
-    !description ||
-    (!includesVariants && basePrice === undefined) ||
-    !category ||
-    !subCategory
-  ) {
-    return res.status(400).json({
-      success: false,
-      message:
-        "Name, description, price, category and subcategory are required",
-    });
-  }
-
-  if (
-    !includesVariants &&
-    (!Number.isFinite(Number(basePrice)) || Number(basePrice) < 0)
-  ) {
-    return res.status(400).json({
-      success: false,
-      message: "Base price must be a non-negative number",
-    });
-  }
-
-  if (
-    stock !== undefined &&
-    (!Number.isInteger(Number(stock)) || Number(stock) < 0)
-  ) {
-    return res.status(400).json({
-      success: false,
-      message: "Stock must be a non-negative integer",
-    });
-  }
-
-  if (
-    discountPrice !== undefined &&
-    discountPrice !== null &&
-    Number(discountPrice) < 0
-  ) {
-    return res.status(400).json({
-      success: false,
-      message: "Discount price cannot be negative",
-    });
-  }
-
-  if (
-    !mongoose.Types.ObjectId.isValid(category) ||
-    !mongoose.Types.ObjectId.isValid(subCategory)
-  ) {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid category or subcategory ID",
-    });
-  }
-
-  const subcategory = await Subcategory.findOne({
-    _id: subCategory,
-    category,
+  const productTypeDoc = await ProductType.findOne({
+    _id: productType,
+    deletedAt: null,
     isActive: true,
-  }).select("_id");
-  if (!subcategory) {
-    return res.status(400).json({
-      success: false,
-      message: "Choose an active subcategory in the selected category",
-    });
-  }
+  }).populate("attributes.attribute", "name code inputType");
 
-  const configuration = await normalizeProductConfiguration(
-    subCategory,
-    attributes,
-    variants
-  );
-  if (configuration.error) {
-    return res.status(400).json({
-      success: false,
-      message: configuration.error,
-    });
-  }
-
-  const variantsWithImages = attachVariantImages(
-    configuration.variants,
-    variants,
-    req.files?.variantImages
-  );
-  if (variantsWithImages.error) {
-    return res.status(400).json({
-      success: false,
-      message: variantsWithImages.error,
-    });
-  }
-
-  if (brand && !mongoose.Types.ObjectId.isValid(brand)) {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid brand ID",
-    });
-  }
-
-  const session = await mongoose.startSession();
-  let product;
-  try {
-    await session.withTransaction(async () => {
-      [product] = await Product.create(
-        [
-          {
-            name: name.trim(),
-            description: description.trim(),
-            basePrice: configuration.variants.length
-              ? Math.min(...configuration.variants.map((variant) => variant.price))
-              : Number(basePrice),
-            discountPrice: !configuration.variants.length &&
-              discountPrice !== undefined && discountPrice !== null
-                ? Number(discountPrice)
-                : undefined,
-            stock: stock !== undefined ? Number(stock) : 0,
-            category,
-            subCategory,
-            brand: brand || null,
-            attributes: configuration.attributes,
-            variants: variantsWithImages.variants,
-            images: uploadedProductImages(req.files.images),
-            condition: condition || "new",
-            seller: req.user.userId,
-            approvalStatus: "pending",
-          },
-        ],
-        { session }
-      );
-
-      await notifyAdmins(
-        {
-          type: "new_product_submission",
-          title: "Product submitted for review",
-          message: `${product.name} is awaiting admin approval.`,
-          href: "/admin/products",
-        },
-        session
-      );
-    });
-  } finally {
-    await session.endSession();
-  }
-
-  return res.status(201).json({
-    success: true,
-    message: "Product submitted for admin approval",
-    data: product,
-  });
-});
-
-export const getMyProducts = asyncHandler(async (req, res) => {
-  const page = Number(req.query.page ?? 1);
-  const limit = Number(req.query.limit ?? 10);
-  if (
-    !Number.isSafeInteger(page) ||
-    !Number.isSafeInteger(limit) ||
-    page < 1 ||
-    limit < 1 ||
-    limit > 100
-  ) {
-    return res.status(400).json({
-      success: false,
-      message: "Page must be positive and limit must be between 1 and 100",
-    });
-  }
-
-  const query = {
-    seller: req.user.userId,
-    isActive: true,
-  };
-  const { range, error } = getCreatedAtRange(req.query);
-  if (error) {
-    return res.status(400).json({ success: false, message: error });
-  }
-  applyCreatedAtRange(query, range);
-
-  const products = await Product.paginate(
-    query,
-    {
-      page: Number(page),
-      limit: Number(limit),
-      sort: { createdAt: -1 },
-    }
-  );
-
-  return res.status(200).json({
-    success: true,
-    data: products.docs,
-    pagination: {
-      totalDocs: products.totalDocs,
-      totalPages: products.totalPages,
-      page: products.page,
-      limit: products.limit,
-      hasNextPage: products.hasNextPage,
-      hasPrevPage: products.hasPrevPage,
-    },
-  });
-});
-
-export const getPendingProducts = asyncHandler(async (req, res) => {
-  const { page = 1, limit = 10 } = req.query;
-  const { range, error } = getCreatedAtRange(req.query);
-  if (error) {
-    return res.status(400).json({ success: false, message: error });
-  }
-  const query = applyCreatedAtRange(
-    { approvalStatus: "pending", isActive: true },
-    range
-  );
-  const products = await Product.paginate(
-    query,
-    {
-      page: Number(page),
-      limit: Number(limit),
-      sort: { createdAt: 1 },
-      populate: [
-        { path: "seller", select: "name email" },
-        { path: "category", select: "name" },
-        { path: "subCategory", select: "name" },
-        { path: "brand", select: "name" },
-      ],
-    }
-  );
-
-  return res.status(200).json({
-    success: true,
-    data: products.docs,
-    pagination: {
-      totalDocs: products.totalDocs,
-      totalPages: products.totalPages,
-      page: products.page,
-      limit: products.limit,
-      hasNextPage: products.hasNextPage,
-      hasPrevPage: products.hasPrevPage,
-    },
-  });
-});
-
-export const getAdminProducts = asyncHandler(async (req, res) => {
-  const page = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
-  const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 20));
-  const { range, error } = getCreatedAtRange(req.query);
-  if (error) {
-    return res.status(400).json({ success: false, message: error });
-  }
-  const query = applyCreatedAtRange({}, range);
-
-  if (typeof req.query.search === "string" && req.query.search.trim()) {
-    query.name = { $regex: req.query.search.trim(), $options: "i" };
-  }
-  if (typeof req.query.status === "string" && req.query.status) {
-    query.approvalStatus = req.query.status;
-  }
-
-  const products = await Product.paginate(query, {
-    page,
-    limit,
-    sort: { createdAt: -1 },
-    populate: [
-      { path: "seller", select: "name email" },
-      { path: "category", select: "name" },
-      { path: "subCategory", select: "name" },
-      { path: "brand", select: "name" },
-    ],
-  });
-
-  return res.status(200).json({
-    success: true,
-    data: products.docs,
-    pagination: {
-      totalDocs: products.totalDocs,
-      totalPages: products.totalPages,
-      page: products.page,
-      limit: products.limit,
-      hasNextPage: products.hasNextPage,
-      hasPrevPage: products.hasPrevPage,
-    },
-  });
-});
-
-export const reviewProduct = asyncHandler(async (req, res) => {
-  const { id } = req.params;
-  const { status, reviewNote = "" } = req.body;
-
-  if (!mongoose.Types.ObjectId.isValid(id)) {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid product ID",
-    });
-  }
-
-  if (!["approved", "rejected"].includes(status)) {
-    return res.status(400).json({
-      success: false,
-      message: "Review status must be approved or rejected",
-    });
-  }
-
-  if (typeof reviewNote !== "string") {
-    return res.status(400).json({
-      success: false,
-      message: "Review note must be a string",
-    });
-  }
-
-  const product = await Product.findOneAndUpdate(
-    { _id: id, approvalStatus: "pending", isActive: true },
-    {
-      $set: {
-        approvalStatus: status,
-        reviewNote: reviewNote.trim(),
-      },
-    },
-    { new: true, runValidators: true }
-  );
-
-  if (!product) {
-    const existingProduct = await Product.findById(id).select("_id");
-    return res.status(existingProduct ? 409 : 404).json({
-      success: false,
-      message: existingProduct
-        ? "Product is not awaiting review"
-        : "Product not found",
-    });
-  }
-
-  return res.status(200).json({
-    success: true,
-    message: `Product ${status} successfully`,
-    data: product,
-  });
-});
-
-export const getProductById = asyncHandler(async (req, res) => {
-  const { id } = req.params;
-
-  if (!mongoose.Types.ObjectId.isValid(id)) {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid product ID",
-    });
-  }
-
-  const approvedSellerIds = await getApprovedSellerIds();
-  const product = await Product.findOne({
-    _id: id,
-    isActive: true,
-    approvalStatus: { $in: ["approved", null] },
-    seller: { $in: approvedSellerIds },
-  })
-    .populate("category", "name")
-    .populate("subCategory", "name")
-    .populate("brand", "name")
-    .populate("seller", "name avatar");
-
-  if (!product) {
+  if (!productTypeDoc) {
     return res.status(404).json({
       success: false,
-      message: "Product not found",
+      message: "Product type not found or inactive",
     });
   }
 
-  return res.status(200).json({
-    success: true,
-    data: product,
-  });
-});
+  const slug = createSlug(name.trim());
 
-export const getAllProducts = asyncHandler(async (req, res) => {
-  const {
-    page = 1,
-    limit = 10,
-    search,
-    category,
-    subCategory,
+  const existing = await Product.findOne({
+    seller: sellerId,
+    slug,
+    deletedAt: null,
+  });
+
+  if (existing) {
+    return res.status(409).json({
+      success: false,
+      message: "You already have a product with this name",
+    });
+  }
+
+  const { brand, brandName, specifications } = await resolveBrandAndSpecs(
+    brandId,
+    rawSpecs
+  );
+
+  const product = await Product.create({
+    name: name.trim(),
+    slug,
+    description: description?.trim() || "",
+    productType,
+    seller: sellerId,
+    category: productTypeDoc.category,
     brand,
-    condition,
-    minPrice,
-    maxPrice,
-    sort,
-  } = req.query;
-
-  const query = {
+    brandName,
+    specifications,
+    status: "draft",
     isActive: true,
-    approvalStatus: { $in: ["approved", null] },
-    seller: { $in: await getApprovedSellerIds() },
-  };
-
-  if (search && search.trim()) {
-    query.$or = [
-      {
-        name: {
-          $regex: search.trim(),
-          $options: "i",
-        },
-      },
-      {
-        description: {
-          $regex: search.trim(),
-          $options: "i",
-        },
-      },
-    ];
-  }
-
-  if (category) {
-    if (!mongoose.Types.ObjectId.isValid(category)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid category ID",
-      });
-    }
-
-    query.category = category;
-  }
-
-  if (subCategory) {
-    if (!mongoose.Types.ObjectId.isValid(subCategory)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid subcategory ID",
-      });
-    }
-
-    query.subCategory = subCategory;
-  }
-
-  if (brand) {
-    if (!mongoose.Types.ObjectId.isValid(brand)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid brand ID",
-      });
-    }
-
-    query.brand = brand;
-  }
-
-  if (condition) {
-    query.condition = condition;
-  }
-
-  if (minPrice !== undefined || maxPrice !== undefined) {
-    query.basePrice = {};
-
-    if (minPrice !== undefined) {
-      query.basePrice.$gte = Number(minPrice);
-    }
-
-    if (maxPrice !== undefined) {
-      query.basePrice.$lte = Number(maxPrice);
-    }
-  }
-
-  let sortOption = {
-    createdAt: -1,
-  };
-
-  if (sort === "price_asc") {
-    sortOption = {
-      basePrice: 1,
-    };
-  }
-
-  if (sort === "price_desc") {
-    sortOption = {
-      basePrice: -1,
-    };
-  }
-
-  if (sort === "newest") {
-    sortOption = {
-      createdAt: -1,
-    };
-  }
-
-  const products = await Product.paginate(query, {
-    page: Number(page),
-    limit: Number(limit),
-    sort: sortOption,
-    populate: [
-      {
-        path: "category",
-        select: "name",
-      },
-      {
-        path: "subCategory",
-        select: "name",
-      },
-      {
-        path: "brand",
-        select: "name",
-      },
-      {
-        path: "seller",
-        select: "name",
-      },
-    ],
+    options: [],
+    variants: [],
+    hasVariants: false,
+    pendingRevision: null,
   });
 
-  return res.status(200).json({
+  res.status(201).json({
     success: true,
-    data: products.docs,
-    pagination: {
-      totalDocs: products.totalDocs,
-      totalPages: products.totalPages,
-      page: products.page,
-      limit: products.limit,
-      hasNextPage: products.hasNextPage,
-      hasPrevPage: products.hasPrevPage,
+    message: "Product created successfully",
+    data: {
+      product,
+      availableAttributes: productTypeDoc.attributes.filter((a) => a.isVariant),
     },
   });
 });
 
 export const updateProduct = asyncHandler(async (req, res) => {
-  const { id } = req.params;
-
+  const { productId } = req.params;
   const {
     name,
     description,
-    basePrice,
-    discountPrice,
-    stock,
-    category,
-    subCategory,
-    brand,
-    attributes: attributesInput,
-    variants: variantsInput,
-    condition,
+    brand: brandId,
+    specifications: rawSpecs,
   } = req.body;
-  let attributes;
-  let variants;
 
-  try {
-    attributes = parseJsonField(attributesInput, "Attributes", undefined);
-    variants = parseJsonField(variantsInput, "Variants", undefined);
-  } catch (error) {
-    return res.status(error.statusCode || 400).json({
-      success: false,
-      message: error.message,
-    });
-  }
-
-  if (req.body.images !== undefined) {
-    return res.status(400).json({
-      success: false,
-      message: "Upload product images as files using the images field",
-    });
-  }
-
-  if (!mongoose.Types.ObjectId.isValid(id)) {
+  if (!isValidId(productId)) {
     return res.status(400).json({
       success: false,
       message: "Invalid product ID",
     });
   }
 
-  const product = await Product.findById(id);
+  const product = await validateProductOwnership(productId, req.user.id);
 
   if (!product) {
     return res.status(404).json({
@@ -887,174 +238,187 @@ export const updateProduct = asyncHandler(async (req, res) => {
     });
   }
 
-  if (product.seller.toString() !== req.user.userId.toString()) {
-    return res.status(403).json({
+  try {
+    assertActiveForEdit(product);
+  } catch (error) {
+    return res.status(error.statusCode || 400).json({
       success: false,
-      message: "You are not allowed to update this product",
+      message: error.message,
+    });
+  }
+
+  if (name !== undefined && typeof name !== "string") {
+    return res.status(400).json({
+      success: false,
+      message: "Product name must be a string",
+    });
+  }
+
+  if (description !== undefined && typeof description !== "string") {
+    return res.status(400).json({
+      success: false,
+      message: "Description must be a string",
+    });
+  }
+
+  if (isLive(product)) {
+    const next = buildPendingBase(product);
+
+    if (name !== undefined) {
+      const trimmed = name.trim();
+      if (!trimmed) {
+        return res.status(400).json({
+          success: false,
+          message: "Name cannot be empty",
+        });
+      }
+      next.name = trimmed;
+    }
+
+    if (description !== undefined) {
+      next.description = description.trim();
+    }
+
+    if (brandId !== undefined || rawSpecs !== undefined) {
+      const resolved = await resolveBrandAndSpecs(
+        brandId !== undefined ? brandId : next.brand,
+        rawSpecs !== undefined ? rawSpecs : next.specifications
+      );
+      next.brand = resolved.brand;
+      next.brandName = resolved.brandName;
+      next.specifications = resolved.specifications;
+    }
+
+    next.status = "pending";
+    next.submittedAt = new Date();
+    next.rejectionReason = undefined;
+
+    product.pendingRevision = next;
+    await product.save();
+
+    return res.status(200).json({
+      success: true,
+      message:
+        "Content changes submitted for approval. Customers still see the current live product.",
+      data: {
+        live: {
+          name: product.name,
+          description: product.description,
+          brand: product.brand,
+          brandName: product.brandName,
+          specifications: product.specifications,
+          status: product.status,
+          isActive: product.isActive,
+        },
+        pendingRevision: product.pendingRevision,
+      },
+    });
+  }
+
+  if (!EDITABLE_FIRST_STATUSES.includes(product.status)) {
+    return res.status(400).json({
+      success: false,
+      message: "Only draft or rejected products can be edited directly",
     });
   }
 
   if (name !== undefined) {
-    if (!name.trim()) {
+    const trimmed = name.trim();
+    if (!trimmed) {
       return res.status(400).json({
         success: false,
-        message: "Product name cannot be empty",
+        message: "Name cannot be empty",
       });
     }
 
-    product.name = name.trim();
+    const slug = createSlug(trimmed);
+    const duplicate = await Product.findOne({
+      _id: { $ne: productId },
+      seller: req.user.id,
+      slug,
+      deletedAt: null,
+    });
+
+    if (duplicate) {
+      return res.status(409).json({
+        success: false,
+        message: "You already have a product with this name",
+      });
+    }
+
+    product.name = trimmed;
+    product.slug = slug;
   }
 
   if (description !== undefined) {
     product.description = description.trim();
   }
 
-  if (basePrice !== undefined) {
-    if (Number(basePrice) < 0) {
-      return res.status(400).json({
-        success: false,
-        message: "Base price cannot be negative",
-      });
-    }
-
-    product.basePrice = Number(basePrice);
-  }
-
-  if (discountPrice !== undefined) {
-    product.discountPrice =
-      discountPrice === null ? null : Number(discountPrice);
-  }
-
-  if (stock !== undefined) {
-    if (!Number.isInteger(Number(stock)) || Number(stock) < 0) {
-      return res.status(400).json({
-        success: false,
-        message: "Stock must be a non-negative integer",
-      });
-    }
-
-    product.stock = Number(stock);
-  }
-
-  if (category !== undefined) {
-    if (!mongoose.Types.ObjectId.isValid(category)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid category ID",
-      });
-    }
-
-    product.category = category;
-  }
-
-  if (subCategory !== undefined) {
-    if (!mongoose.Types.ObjectId.isValid(subCategory)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid subcategory ID",
-      });
-    }
-
-    product.subCategory = subCategory;
-  }
-
-  if (category !== undefined || subCategory !== undefined) {
-    const subcategory = await Subcategory.findOne({
-      _id: product.subCategory,
-      category: product.category,
-      isActive: true,
-    }).select("_id");
-    if (!subcategory) {
-      return res.status(400).json({
-        success: false,
-        message: "Choose an active subcategory in the selected category",
-      });
-    }
-  }
-
-  if (brand !== undefined) {
-    if (brand !== null && !mongoose.Types.ObjectId.isValid(brand)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid brand ID",
-      });
-    }
-
-    product.brand = brand;
-  }
-
-  if (attributes !== undefined || variants !== undefined) {
-    const variantInputs = variants === undefined
-      ? product.variants.map((variant) => ({
-          ...variant.toObject(),
-          variantId: variant._id.toString(),
-          attributes: plainObject(variant.attributes),
-        }))
-      : variants;
-    const configuration = await normalizeProductConfiguration(
-      product.subCategory,
-      attributes === undefined ? plainObject(product.attributes) : attributes,
-      variantInputs
+  if (brandId !== undefined || rawSpecs !== undefined) {
+    const resolved = await resolveBrandAndSpecs(
+      brandId !== undefined ? brandId : product.brand,
+      rawSpecs !== undefined ? rawSpecs : product.specifications
     );
-    if (configuration.error) {
-      return res.status(400).json({
-        success: false,
-        message: configuration.error,
-      });
-    }
-    const variantsWithImages = attachVariantImages(
-      configuration.variants,
-      variantInputs,
-      req.files?.variantImages,
-      product.variants
-    );
-    if (variantsWithImages.error) {
-      return res.status(400).json({
-        success: false,
-        message: variantsWithImages.error,
-      });
-    }
-    product.attributes = configuration.attributes;
-    product.variants = variantsWithImages.variants;
-    if (configuration.variants.length) {
-      product.basePrice = Math.min(
-        ...configuration.variants.map((variant) => variant.price)
-      );
-      product.discountPrice = undefined;
-    }
+    product.brand = resolved.brand;
+    product.brandName = resolved.brandName;
+    product.specifications = resolved.specifications;
   }
 
-  if (req.files?.images?.length) {
-    product.images = uploadedProductImages(req.files.images);
+  if (product.status === "rejected") {
+    product.status = "draft";
   }
-
-  if (condition !== undefined) {
-    product.condition = condition;
-  }
-
-  product.approvalStatus = "pending";
-  product.reviewNote = "";
 
   await product.save();
 
-  return res.status(200).json({
+  res.status(200).json({
     success: true,
-    message: "Product updated and awaiting admin approval",
+    message: "Product updated successfully",
     data: product,
   });
 });
 
-export const deleteProduct = asyncHandler(async (req, res) => {
-  const { id } = req.params;
+export const updateVariations = asyncHandler(async (req, res) => {
+  const { productId } = req.params;
+  const sellerId = req.user.id;
 
-  if (!mongoose.Types.ObjectId.isValid(id)) {
+  let options = [];
+  try {
+    options =
+      typeof req.body.options === "string"
+        ? JSON.parse(req.body.options)
+        : req.body.options || [];
+  } catch {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid options format",
+    });
+  }
+
+  if (!isValidId(productId)) {
     return res.status(400).json({
       success: false,
       message: "Invalid product ID",
     });
   }
 
-  const product = await Product.findById(id);
+  if (!Array.isArray(options)) {
+    return res.status(400).json({
+      success: false,
+      message: "Options must be an array",
+    });
+  }
+
+  const product = await Product.findOne({
+    _id: productId,
+    seller: sellerId,
+    deletedAt: null,
+  }).populate({
+    path: "productType",
+    populate: {
+      path: "attributes.attribute",
+      select: "name code inputType",
+    },
+  });
 
   if (!product) {
     return res.status(404).json({
@@ -1063,19 +427,1487 @@ export const deleteProduct = asyncHandler(async (req, res) => {
     });
   }
 
-  if (product.seller.toString() !== req.user.userId.toString()) {
-    return res.status(403).json({
+  try {
+    assertActiveForEdit(product);
+  } catch (error) {
+    return res.status(error.statusCode || 400).json({
       success: false,
-      message: "You are not allowed to delete this product",
+      message: error.message,
     });
   }
 
-  product.isActive = false;
+  if (!isLive(product) && !EDITABLE_FIRST_STATUSES.includes(product.status)) {
+    return res.status(400).json({
+      success: false,
+      message: "Cannot edit variations in current status",
+    });
+  }
+
+  if (!product.productType || product.productType.deletedAt) {
+    return res.status(400).json({
+      success: false,
+      message: "Product type is missing or deleted",
+    });
+  }
+
+  const allowedAttributeIds = product.productType.attributes
+    .filter((a) => a.isVariant)
+    .map((a) => getAttrId(a.attribute).toString());
+
+  const files = req.files || [];
+  const processedOptions = [];
+  const seenAttributes = new Set();
+
+  for (const opt of options) {
+    if (!isValidId(opt.attribute)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid attribute ID",
+      });
+    }
+
+    const attributeId = opt.attribute.toString();
+
+    if (seenAttributes.has(attributeId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Duplicate variation attributes are not allowed",
+      });
+    }
+    seenAttributes.add(attributeId);
+
+    if (!allowedAttributeIds.includes(attributeId)) {
+      return res.status(400).json({
+        success: false,
+        message: "Attribute is not allowed as variant for this product type",
+      });
+    }
+
+    if (!Array.isArray(opt.values) || opt.values.length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Each option must have at least one value",
+      });
+    }
+
+    const seenValues = new Set();
+    const processedValues = [];
+
+    for (let i = 0; i < opt.values.length; i++) {
+      const value = opt.values[i];
+      const trimmedValue = String(value.value ?? "").trim();
+
+      if (!trimmedValue) {
+        return res.status(400).json({
+          success: false,
+          message: "Variation values cannot be empty",
+        });
+      }
+
+      const normalizedValue = trimmedValue.toLowerCase();
+      if (seenValues.has(normalizedValue)) {
+        return res.status(400).json({
+          success: false,
+          message: `Duplicate variation value: ${trimmedValue}`,
+        });
+      }
+      seenValues.add(normalizedValue);
+
+      const fieldName = `image_${attributeId}_${i}`;
+      const file = files.find((f) => f.fieldname === fieldName);
+
+      let image = value.image;
+      if (file) {
+        image = {
+          url: file.path,
+          publicId: file.filename,
+        };
+      }
+
+      processedValues.push({
+        value: trimmedValue,
+        slug: createSlug(trimmedValue),
+        image: image || undefined,
+        sortOrder: i,
+      });
+    }
+
+    processedOptions.push({
+      attribute: attributeId,
+      values: processedValues,
+    });
+  }
+
+  if (isLive(product)) {
+    const next = buildPendingBase(product);
+    next.options = processedOptions;
+    next.variants = [];
+    next.status = "pending";
+    next.submittedAt = new Date();
+    next.rejectionReason = undefined;
+
+    product.pendingRevision = next;
+    await product.save();
+
+    return res.status(200).json({
+      success: true,
+      message:
+        "Variations updated in pending revision. Please generate and save variants.",
+      data: product.pendingRevision,
+    });
+  }
+
+  product.options = processedOptions;
+  product.variants = [];
+  product.hasVariants = false;
+  product.minPrice = undefined;
+  product.maxPrice = undefined;
+
+  if (product.status === "rejected") {
+    product.status = "draft";
+  }
 
   await product.save();
 
-  return res.status(200).json({
+  res.status(200).json({
     success: true,
-    message: "Product deleted successfully",
+    message: "Variations updated. Please generate and save variants.",
+    data: product,
+  });
+});
+
+export const generateVariants = asyncHandler(async (req, res) => {
+  const { productId } = req.params;
+
+  if (!isValidId(productId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID",
+    });
+  }
+
+  const product = await Product.findOne({
+    _id: productId,
+    seller: req.user.id,
+    deletedAt: null,
+  })
+    .populate("options.attribute", "code name")
+    .populate("pendingRevision.options.attribute", "code name");
+
+  if (!product) {
+    return res.status(404).json({
+      success: false,
+      message: "Product not found",
+    });
+  }
+
+  const optionsSource = getOptionsSource(product);
+
+  if (!optionsSource?.length) {
+    return res.status(400).json({
+      success: false,
+      message: "Please configure product options first",
+    });
+  }
+
+  const combinations = generateCombinations(optionsSource);
+
+  const result = combinations.map((combo) => {
+    const combination = normalizeCombination(combo);
+    return {
+      combination,
+      combinationKey: buildCombinationKey(combo),
+      price: 0,
+      stock: 0,
+      sku: "",
+    };
+  });
+
+  res.status(200).json({
+    success: true,
+    data: result,
+  });
+});
+
+export const saveVariants = asyncHandler(async (req, res) => {
+  const { productId } = req.params;
+  const { variants = [] } = req.body;
+
+  if (!isValidId(productId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID",
+    });
+  }
+
+  if (!Array.isArray(variants)) {
+    return res.status(400).json({
+      success: false,
+      message: "Variants must be an array",
+    });
+  }
+
+  const product = await Product.findOne({
+    _id: productId,
+    seller: req.user.id,
+    deletedAt: null,
+  })
+    .populate("options.attribute", "code")
+    .populate("pendingRevision.options.attribute", "code");
+
+  if (!product) {
+    return res.status(404).json({
+      success: false,
+      message: "Product not found",
+    });
+  }
+
+  try {
+    assertActiveForEdit(product);
+  } catch (error) {
+    return res.status(error.statusCode || 400).json({
+      success: false,
+      message: error.message,
+    });
+  }
+
+  if (!isLive(product) && !EDITABLE_FIRST_STATUSES.includes(product.status)) {
+    return res.status(400).json({
+      success: false,
+      message: "Cannot save variants in current status",
+    });
+  }
+
+  const optionsForKeys = getOptionsSource(product);
+
+  if (!optionsForKeys?.length) {
+    return res.status(400).json({
+      success: false,
+      message: "Please configure product options first",
+    });
+  }
+
+  const allowedKeys = new Set(
+    generateCombinations(optionsForKeys).map((combo) =>
+      buildCombinationKey(combo)
+    )
+  );
+
+  const processedVariants = [];
+  const seenKeys = new Set();
+
+  for (const v of variants) {
+    const combination = normalizeCombination(
+      Array.isArray(v.combination) ? v.combination : []
+    );
+
+    if (!combination.length) {
+      return res.status(400).json({
+        success: false,
+        message: "Variant combination is required",
+      });
+    }
+
+    const combinationKey =
+      v.combinationKey || buildCombinationKey(combination);
+
+    if (!allowedKeys.has(combinationKey)) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid combination: ${combinationKey}`,
+      });
+    }
+
+    if (seenKeys.has(combinationKey)) {
+      return res.status(400).json({
+        success: false,
+        message: `Duplicate combination: ${combinationKey}`,
+      });
+    }
+    seenKeys.add(combinationKey);
+
+    const isActiveRow = v.isActive !== false;
+    const price = isActiveRow ? Number(v.price) : 0;
+    const stock = isActiveRow ? Number(v.stock) : 0;
+
+    if (!Number.isFinite(price) || price < 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid price for combination: ${combinationKey}`,
+      });
+    }
+
+    if (!Number.isFinite(stock) || stock < 0) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid stock for combination: ${combinationKey}`,
+      });
+    }
+
+    let compareAtPrice;
+    if (
+      isActiveRow &&
+      v.compareAtPrice !== undefined &&
+      v.compareAtPrice !== null &&
+      v.compareAtPrice !== ""
+    ) {
+      compareAtPrice = Number(v.compareAtPrice);
+      if (!Number.isFinite(compareAtPrice) || compareAtPrice < 0) {
+        return res.status(400).json({
+          success: false,
+          message: `Invalid compare-at price for combination: ${combinationKey}`,
+        });
+      }
+    }
+
+    processedVariants.push({
+      combination,
+      combinationKey,
+      sku: isActiveRow ? v.sku?.trim() || "" : "",
+      price,
+      compareAtPrice,
+      stock,
+      image: v.image || undefined,
+      isActive: isActiveRow,
+    });
+  }
+
+  const activeRows = processedVariants.filter((v) => v.isActive);
+
+  if (activeRows.length === 0) {
+    return res.status(400).json({
+      success: false,
+      message: "Please check at least one variant combination to sell",
+    });
+  }
+
+  if (activeRows.some((v) => v.price <= 0)) {
+    return res.status(400).json({
+      success: false,
+      message: "All active variants must have a valid price greater than 0",
+    });
+  }
+
+  if (isLive(product)) {
+    const next = buildPendingBase(product);
+    next.options = optionsForKeys;
+    next.variants = processedVariants;
+    next.status = "pending";
+    next.submittedAt = new Date();
+    next.rejectionReason = undefined;
+
+    product.pendingRevision = next;
+    await product.save();
+
+    return res.status(200).json({
+      success: true,
+      message: "Variant changes pending approval. Live product unchanged.",
+      data: product.pendingRevision,
+    });
+  }
+
+  const priceRange = calculatePriceRange(processedVariants);
+  product.variants = processedVariants;
+  product.hasVariants = activeRows.length > 0;
+  product.minPrice = priceRange.minPrice;
+  product.maxPrice = priceRange.maxPrice;
+
+  if (product.status === "rejected") {
+    product.status = "draft";
+  }
+
+  await product.save();
+
+  const result = await Product.findById(product._id)
+    .populate("options.attribute", "name code inputType")
+    .populate("variants.combination.attribute", "name code");
+
+  res.status(200).json({
+    success: true,
+    message: "Variants saved successfully",
+    data: result,
+  });
+});
+
+export const updateLiveStockPrice = asyncHandler(async (req, res) => {
+  const { productId } = req.params;
+  const { variants } = req.body;
+
+  if (!isValidId(productId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID",
+    });
+  }
+
+  if (!Array.isArray(variants) || variants.length === 0) {
+    return res.status(400).json({
+      success: false,
+      message: "Variants array is required: [{ variantId, price?, stock? }]",
+    });
+  }
+
+  const product = await Product.findOne({
+    _id: productId,
+    seller: req.user.id,
+    deletedAt: null,
+  });
+
+  if (!product) {
+    return res.status(404).json({
+      success: false,
+      message: "Product not found",
+    });
+  }
+
+  if (!isLive(product)) {
+    return res.status(400).json({
+      success: false,
+      message: "Only live products can update stock and price immediately",
+    });
+  }
+
+  try {
+    assertActiveForEdit(product);
+  } catch (error) {
+    return res.status(error.statusCode || 400).json({
+      success: false,
+      message: error.message,
+    });
+  }
+
+  const seenVariantIds = new Set();
+
+  for (const row of variants) {
+    if (!isValidId(row.variantId)) {
+      return res.status(400).json({
+        success: false,
+        message: `Invalid variant ID: ${row.variantId}`,
+      });
+    }
+
+    if (seenVariantIds.has(row.variantId.toString())) {
+      return res.status(400).json({
+        success: false,
+        message: "Duplicate variant update is not allowed",
+      });
+    }
+    seenVariantIds.add(row.variantId.toString());
+
+    const variant = product.variants.id(row.variantId);
+    if (!variant || variant.isActive === false) {
+      return res.status(400).json({
+        success: false,
+        message: `Variant not found or inactive: ${row.variantId}`,
+      });
+    }
+
+    if (row.stock !== undefined) {
+      const stock = Number(row.stock);
+      if (!Number.isFinite(stock) || stock < 0) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid stock",
+        });
+      }
+      variant.stock = stock;
+    }
+
+    if (row.price !== undefined) {
+      const price = Number(row.price);
+      if (!Number.isFinite(price) || price <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid price",
+        });
+      }
+      variant.price = price;
+    }
+  }
+
+  const priceRange = calculatePriceRange(product.variants);
+  product.minPrice = priceRange.minPrice;
+  product.maxPrice = priceRange.maxPrice;
+  await product.save();
+
+  res.status(200).json({
+    success: true,
+    message: "Price/stock updated immediately",
+    data: product,
+  });
+});
+
+export const setProductActive = asyncHandler(async (req, res) => {
+  const { productId } = req.params;
+  const { isActive } = req.body;
+
+  if (!isValidId(productId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID",
+    });
+  }
+
+  if (typeof isActive !== "boolean") {
+    return res.status(400).json({
+      success: false,
+      message: "isActive must be a boolean",
+    });
+  }
+
+  const product = await Product.findOne({
+    _id: productId,
+    seller: req.user.id,
+    deletedAt: null,
+  });
+
+  if (!product) {
+    return res.status(404).json({
+      success: false,
+      message: "Product not found",
+    });
+  }
+
+  if (isActive === true && !isLive(product)) {
+    return res.status(400).json({
+      success: false,
+      message:
+        "Only approved/published products can be activated for customers",
+    });
+  }
+
+  product.isActive = isActive;
+  await product.save();
+
+  res.status(200).json({
+    success: true,
+    message: isActive
+      ? "Product activated (visible to customers)"
+      : "Product deactivated (hidden; editing locked until activated)",
+    data: {
+      id: product._id,
+      isActive: product.isActive,
+      status: product.status,
+    },
+  });
+});
+
+export const submitProduct = asyncHandler(async (req, res) => {
+  const { productId } = req.params;
+
+  if (!isValidId(productId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID",
+    });
+  }
+
+  const product = await Product.findOne({
+    _id: productId,
+    seller: req.user.id,
+    deletedAt: null,
+  });
+
+  if (!product) {
+    return res.status(404).json({
+      success: false,
+      message: "Product not found",
+    });
+  }
+
+  if (isLive(product)) {
+    return res.status(400).json({
+      success: false,
+      message:
+        "Product is already live. Content changes use pending revision.",
+    });
+  }
+
+  if (!EDITABLE_FIRST_STATUSES.includes(product.status)) {
+    return res.status(400).json({
+      success: false,
+      message: "Only draft or rejected products can be submitted",
+    });
+  }
+
+  if (!product.variants?.length) {
+    return res.status(400).json({
+      success: false,
+      message: "Please add at least one variant before submitting",
+    });
+  }
+
+  const activeVariants = product.variants.filter((v) => v.isActive !== false);
+
+  if (!activeVariants.length) {
+    return res.status(400).json({
+      success: false,
+      message: "At least one active variant is required",
+    });
+  }
+
+  const invalid = activeVariants.find(
+    (v) => !Number.isFinite(Number(v.price)) || Number(v.price) <= 0
+  );
+
+  if (invalid) {
+    return res.status(400).json({
+      success: false,
+      message: "All active variants must have a valid price greater than 0",
+    });
+  }
+
+  const priceRange = calculatePriceRange(product.variants);
+  product.minPrice = priceRange.minPrice;
+  product.maxPrice = priceRange.maxPrice;
+  product.hasVariants = product.variants.length > 0;
+  product.status = "pending";
+  product.rejectionReason = undefined;
+  product.pendingRevision = null;
+
+  await product.save();
+
+  res.status(200).json({
+    success: true,
+    message: "Product submitted for approval",
+    data: product,
+  });
+});
+
+export const getMyProducts = asyncHandler(async (req, res) => {
+  if (
+    !isAllowedSort(req.query.sort, [
+      "name",
+      "createdAt",
+      "minPrice",
+      "maxPrice",
+    ])
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Sort must be name, createdAt, minPrice, or maxPrice",
+    });
+  }
+
+  const { query, sort, skip, limit, page } = buildQuery(req.query, {
+    searchFields: ["name", "brandName"],
+    filterFields: ["status", "isActive", "productType", "category", "brand"],
+    defaultSort: "-createdAt",
+  });
+
+  query.seller = req.user.id;
+  query.deletedAt = req.query.trash === "true" ? { $ne: null } : null;
+
+  const { range, error } = buildDateRange(
+    req.query.startDate,
+    req.query.endDate
+  );
+  if (error) {
+    return res.status(400).json({ success: false, message: error });
+  }
+  if (range) query.createdAt = range;
+
+  const [products, total] = await Promise.all([
+    Product.find(query)
+      .populate("productType", "name")
+      .populate("category", "name")
+      .populate("brand", "name")
+      .sort(sort)
+      .skip(skip)
+      .limit(limit),
+    Product.countDocuments(query),
+  ]);
+
+  res.status(200).json({
+    success: true,
+    data: products,
+    pagination: {
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit) || 1,
+    },
+  });
+});
+
+export const getProduct = asyncHandler(async (req, res) => {
+  const { productId } = req.params;
+
+  if (!isValidId(productId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID",
+    });
+  }
+
+  const product = await Product.findOne({
+    _id: productId,
+    seller: req.user.id,
+    deletedAt: null,
+  })
+    .populate("productType", "name attributes")
+    .populate("category", "name")
+    .populate("brand", "name specFields")
+    .populate("options.attribute", "name code inputType")
+    .populate("variants.combination.attribute", "name code");
+
+  if (!product) {
+    return res.status(404).json({
+      success: false,
+      message: "Product not found",
+    });
+  }
+
+  res.status(200).json({
+    success: true,
+    data: product,
+  });
+});
+
+export const softDeleteProduct = asyncHandler(async (req, res) => {
+  const { productId } = req.params;
+
+  if (!isValidId(productId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID",
+    });
+  }
+
+  const product = await Product.findOneAndUpdate(
+    { _id: productId, seller: req.user.id, deletedAt: null },
+    { isActive: false, deletedAt: new Date() },
+    { new: true }
+  );
+
+  if (!product) {
+    return res.status(404).json({
+      success: false,
+      message: "Product not found or already deleted",
+    });
+  }
+
+  res.status(200).json({
+    success: true,
+    message: "Product moved to trash",
+    data: product,
+  });
+});
+
+export const restoreProduct = asyncHandler(async (req, res) => {
+  const { productId } = req.params;
+
+  if (!isValidId(productId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID",
+    });
+  }
+
+  const product = await Product.findOneAndUpdate(
+    { _id: productId, seller: req.user.id, deletedAt: { $ne: null } },
+    { isActive: true, deletedAt: null },
+    { new: true }
+  );
+
+  if (!product) {
+    return res.status(404).json({
+      success: false,
+      message: "Deleted product not found",
+    });
+  }
+
+  res.status(200).json({
+    success: true,
+    message: "Product restored successfully",
+    data: product,
+  });
+});
+
+export const hardDeleteProduct = asyncHandler(async (req, res) => {
+  const { productId } = req.params;
+
+  if (!isValidId(productId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID",
+    });
+  }
+
+  const product = await Product.findOneAndDelete({
+    _id: productId,
+    seller: req.user.id,
+    deletedAt: { $ne: null },
+  });
+
+  if (!product) {
+    return res.status(404).json({
+      success: false,
+      message: "Product not found in trash. Move it to trash first.",
+    });
+  }
+
+  res.status(200).json({
+    success: true,
+    message: "Product permanently deleted",
+  });
+});
+
+export const getAllProducts = asyncHandler(async (req, res) => {
+  const { query, sort, skip, limit, page } = buildQuery(req.query, {
+    searchFields: ["name", "brandName"],
+    filterFields: ["productType", "category", "brand"],
+    defaultSort: "-createdAt",
+  });
+
+  const approvedSellerIds = await User.find({
+    role: "seller",
+    sellerStatus: "approved",
+  }).distinct("_id");
+
+  query.seller = { $in: approvedSellerIds };
+  query.status = { $in: PUBLIC_STATUSES };
+  query.deletedAt = null;
+  query.isActive = true;
+
+  const { minPrice, maxPrice } = req.query;
+  if (minPrice !== undefined && Number.isFinite(Number(minPrice))) {
+    query.maxPrice = { $gte: Number(minPrice) };
+  }
+  if (maxPrice !== undefined && Number.isFinite(Number(maxPrice))) {
+    query.minPrice = { $lte: Number(maxPrice) };
+  }
+
+  const [products, total] = await Promise.all([
+    Product.find(query)
+      .select(PRIVATE_FIELDS)
+      .populate("seller", "username")
+      .populate("productType", "name")
+      .populate("category", "name")
+      .populate("brand", "name")
+      .sort(sort)
+      .skip(skip)
+      .limit(limit)
+      .lean(),
+    Product.countDocuments(query),
+  ]);
+
+  const data = products.map((p) => {
+    const activeVariants = (p.variants || []).filter(
+      (v) => v.isActive !== false
+    );
+    const totalStock = activeVariants.reduce(
+      (sum, v) => sum + (Number(v.stock) || 0),
+      0
+    );
+
+    let image = null;
+    const firstWithImage = activeVariants.find((v) => v.image?.url);
+    if (firstWithImage) image = firstWithImage.image;
+    else if (p.options?.length) {
+      for (const opt of p.options) {
+        const valWithImg = (opt.values || []).find((v) => v.image?.url);
+        if (valWithImg) {
+          image = valWithImg.image;
+          break;
+        }
+      }
+    }
+
+    return {
+      _id: p._id,
+      name: p.name,
+      slug: p.slug,
+      minPrice: p.minPrice,
+      maxPrice: p.maxPrice,
+      category: p.category,
+      seller: p.seller,
+      productType: p.productType,
+      brand: p.brand,
+      brandName: p.brandName,
+      image,
+      totalStock,
+      isSoldOut: totalStock === 0,
+    };
+  });
+
+  res.status(200).json({
+    success: true,
+    data,
+    pagination: {
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit) || 1,
+    },
+  });
+});
+
+export const getPublicProduct = asyncHandler(async (req, res) => {
+  const { productId } = req.params;
+
+  if (!mongoose.isValidObjectId(productId)) {
+    return res
+      .status(400)
+      .json({ success: false, message: "Invalid product ID" });
+  }
+
+  const product = await Product.findOne({
+    _id: productId,
+    status: { $in: PUBLIC_STATUSES },
+    deletedAt: null,
+    isActive: true,
+  })
+    .select(PRIVATE_FIELDS)
+    .populate("seller", "username role sellerStatus")
+    .populate("productType", "name")
+    .populate("category", "name")
+    .populate("brand", "name specFields")
+    .populate("options.attribute", "name code inputType")
+    .populate("variants.combination.attribute", "name code");
+
+  if (
+    !product ||
+    !product.seller ||
+    product.seller.role !== "seller" ||
+    product.seller.sellerStatus !== "approved"
+  ) {
+    return res
+      .status(404)
+      .json({ success: false, message: "Product not found" });
+  }
+
+  const data = product.toObject();
+  data.seller = { _id: data.seller._id, username: data.seller.username };
+  data.variants = (data.variants || []).filter((v) => v.isActive !== false);
+
+  res.status(200).json({ success: true, data });
+});
+
+export const getPendingProducts = asyncHandler(async (req, res) => {
+  const { sort, skip, limit, page } = buildQuery(req.query, {
+    searchFields: ["name", "brandName"],
+    defaultSort: "-createdAt",
+  });
+
+  const filter = {
+    deletedAt: null,
+    $or: [{ status: "pending" }, { "pendingRevision.status": "pending" }],
+  };
+
+  const { range, error } = buildDateRange(
+    req.query.startDate,
+    req.query.endDate
+  );
+  if (error) {
+    return res.status(400).json({ success: false, message: error });
+  }
+  if (range) filter.createdAt = range;
+
+  if (req.query.search?.trim()) {
+    filter.name = {
+      $regex: req.query.search.trim(),
+      $options: "i",
+    };
+  }
+
+  const [products, total] = await Promise.all([
+    Product.find(filter)
+      .populate("seller", "username email")
+      .populate("productType", "name")
+      .populate("brand", "name")
+      .populate("options.attribute", "name code inputType")
+      .sort(sort)
+      .skip(skip)
+      .limit(limit),
+    Product.countDocuments(filter),
+  ]);
+
+  res.status(200).json({
+    success: true,
+    message: "Pending products fetched successfully",
+    data: products,
+    pagination: {
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit) || 1,
+    },
+  });
+});
+
+export const approveProduct = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+
+  if (!isValidId(id)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID",
+    });
+  }
+
+  const product = await Product.findOne({ _id: id, deletedAt: null });
+
+  if (!product) {
+    return res.status(404).json({
+      success: false,
+      message: "Product not found",
+    });
+  }
+
+  if (product.status !== "pending") {
+    return res.status(400).json({
+      success: false,
+      message: "Only first-time pending products can be approved here",
+    });
+  }
+
+  const activeVariants = (product.variants || []).filter(
+    (v) => v.isActive !== false
+  );
+
+  if (!activeVariants.length) {
+    return res.status(400).json({
+      success: false,
+      message: "Product must have at least one active variant",
+    });
+  }
+
+  const invalid = activeVariants.find(
+    (v) => !Number.isFinite(Number(v.price)) || Number(v.price) <= 0
+  );
+
+  if (invalid) {
+    return res.status(400).json({
+      success: false,
+      message: "All active variants must have a valid price",
+    });
+  }
+
+  const priceRange = calculatePriceRange(product.variants);
+  product.minPrice = priceRange.minPrice;
+  product.maxPrice = priceRange.maxPrice;
+  product.status = "approved";
+  product.isActive = true;
+  product.rejectionReason = undefined;
+  product.reviewedBy = req.user.id;
+  product.reviewedAt = new Date();
+  product.pendingRevision = null;
+
+  await product.save();
+
+  res.status(200).json({
+    success: true,
+    message: "Product approved and now live",
+    data: product,
+  });
+});
+
+export const rejectProduct = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const { reason } = req.body;
+
+  if (!isValidId(id)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID",
+    });
+  }
+
+  if (!reason?.trim()) {
+    return res.status(400).json({
+      success: false,
+      message: "Rejection reason is required",
+    });
+  }
+
+  const product = await Product.findOne({ _id: id, deletedAt: null });
+
+  if (!product) {
+    return res.status(404).json({
+      success: false,
+      message: "Product not found",
+    });
+  }
+
+  if (product.status !== "pending") {
+    return res.status(400).json({
+      success: false,
+      message: "Only first-time pending products can be rejected here",
+    });
+  }
+
+  product.status = "rejected";
+  product.rejectionReason = reason.trim();
+  product.reviewedBy = req.user.id;
+  product.reviewedAt = new Date();
+
+  await product.save();
+
+  res.status(200).json({
+    success: true,
+    message: "Product rejected",
+    data: product,
+  });
+});
+
+export const approveRevision = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+
+  if (!isValidId(id)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID",
+    });
+  }
+
+  const product = await Product.findOne({ _id: id, deletedAt: null });
+
+  if (!product) {
+    return res.status(404).json({
+      success: false,
+      message: "Product not found",
+    });
+  }
+
+  if (
+    !product.pendingRevision ||
+    product.pendingRevision.status !== "pending"
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "No pending content revision to approve",
+    });
+  }
+
+  const rev = product.pendingRevision;
+
+  if (rev.name) {
+    product.name = rev.name;
+    product.slug = createSlug(rev.name);
+  }
+  if (rev.description !== undefined) {
+    product.description = rev.description;
+  }
+  if (rev.brand !== undefined) {
+    product.brand = rev.brand;
+    product.brandName = rev.brandName || "";
+  }
+  if (Array.isArray(rev.specifications)) {
+    product.specifications = rev.specifications;
+  }
+  if (rev.options !== undefined) {
+    product.options = rev.options;
+  }
+  if (rev.variants !== undefined) {
+    product.variants = rev.variants;
+    product.hasVariants = rev.variants.length > 0;
+  }
+
+  const priceRange = calculatePriceRange(product.variants);
+  product.minPrice = priceRange.minPrice;
+  product.maxPrice = priceRange.maxPrice;
+  product.pendingRevision = null;
+  product.reviewedBy = req.user.id;
+  product.reviewedAt = new Date();
+
+  await product.save();
+
+  res.status(200).json({
+    success: true,
+    message: "Revision approved. Live product updated.",
+    data: product,
+  });
+});
+
+export const rejectRevision = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+  const { reason } = req.body;
+
+  if (!isValidId(id)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID",
+    });
+  }
+
+  if (!reason?.trim()) {
+    return res.status(400).json({
+      success: false,
+      message: "Rejection reason is required",
+    });
+  }
+
+  const product = await Product.findOne({ _id: id, deletedAt: null });
+
+  if (!product) {
+    return res.status(404).json({
+      success: false,
+      message: "Product not found",
+    });
+  }
+
+  if (
+    !product.pendingRevision ||
+    product.pendingRevision.status !== "pending"
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "No pending content revision to reject",
+    });
+  }
+
+  product.pendingRevision.status = "rejected";
+  product.pendingRevision.rejectionReason = reason.trim();
+  product.pendingRevision.reviewedBy = req.user.id;
+  product.pendingRevision.reviewedAt = new Date();
+
+  await product.save();
+
+  res.status(200).json({
+    success: true,
+    message: "Revision rejected. Live product unchanged.",
+    data: product,
+  });
+});
+
+export const getProductForReview = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+
+  if (!isValidId(id)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID",
+    });
+  }
+
+  const product = await Product.findOne({ _id: id, deletedAt: null })
+    .populate("seller", "username email")
+    .populate("productType", "name")
+    .populate("category", "name")
+    .populate("brand", "name specFields")
+    .populate("options.attribute", "name code inputType")
+    .populate("variants.combination.attribute", "name code");
+
+  if (!product) {
+    return res.status(404).json({
+      success: false,
+      message: "Product not found",
+    });
+  }
+
+  res.status(200).json({
+    success: true,
+    data: product,
+  });
+});
+
+export const dismissRevision = asyncHandler(async (req, res) => {
+  const { productId } = req.params;
+
+  if (!isValidId(productId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid product ID",
+    });
+  }
+
+  const product = await Product.findOne({
+    _id: productId,
+    seller: req.user.id,
+    deletedAt: null,
+  });
+
+  if (!product) {
+    return res.status(404).json({
+      success: false,
+      message: "Product not found",
+    });
+  }
+
+  if (
+    !product.pendingRevision ||
+    product.pendingRevision.status !== "rejected"
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "No rejected revision to dismiss",
+    });
+  }
+
+  product.pendingRevision = null;
+  await product.save();
+
+  res.status(200).json({
+    success: true,
+    message: "Rejected revision dismissed",
+    data: product,
+  });
+});
+
+export const getAllSellerShops = asyncHandler(async (req, res) => {
+  const { search = "", status = "", page = 1, limit = 15 } = req.query;
+
+  const filter = {
+    sellerStatus: status ? status : { $in: ["approved", "suspended"] },
+  };
+
+  const { range, error } = buildDateRange(
+    req.query.startDate,
+    req.query.endDate
+  );
+  if (error) {
+    return res.status(400).json({ success: false, message: error });
+  }
+  if (range) filter.createdAt = range;
+
+  if (search.trim()) {
+    const escaped = escapeRegex(search.trim());
+    filter.$or = [
+      { username: { $regex: escaped, $options: "i" } },
+      { email: { $regex: escaped, $options: "i" } },
+    ];
+  }
+
+  const currentPage = Math.max(1, Number(page) || 1);
+  const perPage = Math.min(100, Math.max(1, Number(limit) || 15));
+  const skip = (currentPage - 1) * perPage;
+
+  const [sellers, total] = await Promise.all([
+    User.find(filter)
+      .select("-password")
+      .populate({
+        path: "sellerApplications",
+        options: { sort: { createdAt: -1 } },
+      })
+      .sort("-createdAt")
+      .skip(skip)
+      .limit(perPage)
+      .lean(),
+    User.countDocuments(filter),
+  ]);
+
+  const sellerIds = sellers.map((s) => s._id);
+
+  const counts = await Product.aggregate([
+    { $match: { seller: { $in: sellerIds }, deletedAt: null } },
+    {
+      $group: {
+        _id: "$seller",
+        totalProducts: { $sum: 1 },
+        liveProducts: {
+          $sum: {
+            $cond: [
+              {
+                $and: [
+                  { $in: ["$status", ["approved", "published"]] },
+                  { $eq: ["$isActive", true] },
+                ],
+              },
+              1,
+              0,
+            ],
+          },
+        },
+      },
+    },
+  ]);
+
+  const countMap = new Map(counts.map((c) => [c._id.toString(), c]));
+
+  const shops = sellers.map((s) => {
+    const app = latestApp(s.sellerApplications);
+    const stat = countMap.get(s._id.toString()) || {
+      totalProducts: 0,
+      liveProducts: 0,
+    };
+
+    return {
+      _id: s._id,
+      username: s.username,
+      email: s.email,
+      role: s.role,
+      sellerStatus: s.sellerStatus,
+      shopName: app?.businessName || `${s.username}'s Shop`,
+      businessPhone: app?.businessPhone || "—",
+      businessAddress: app?.businessAddress || "—",
+      applicationId: app?._id || null,
+      totalProducts: stat.totalProducts,
+      liveProducts: stat.liveProducts,
+    };
+  });
+
+  res.status(200).json({
+    success: true,
+    data: {
+      shops,
+      total,
+      page: currentPage,
+      pages: Math.ceil(total / perPage) || 1,
+    },
+  });
+});
+
+export const getSellerShopProducts = asyncHandler(async (req, res) => {
+  const { sellerId } = req.params;
+  const { search = "", status = "" } = req.query;
+
+  const seller = await User.findById(sellerId)
+    .select("-password")
+    .populate({
+      path: "sellerApplications",
+      options: { sort: { createdAt: -1 } },
+    })
+    .lean();
+
+  if (!seller) {
+    return res.status(404).json({
+      success: false,
+      message: "Seller not found",
+    });
+  }
+
+  const filter = { seller: sellerId, deletedAt: null };
+
+  const { range, error } = buildDateRange(
+    req.query.startDate,
+    req.query.endDate
+  );
+  if (error) {
+    return res.status(400).json({ success: false, message: error });
+  }
+  if (range) filter.createdAt = range;
+  if (status) filter.status = status;
+
+  if (search.trim()) {
+    filter.name = {
+      $regex: escapeRegex(search.trim()),
+      $options: "i",
+    };
+  }
+
+  const products = await Product.find(filter)
+    .populate("category", "name")
+    .populate("productType", "name")
+    .populate("brand", "name")
+    .sort("-createdAt")
+    .lean();
+
+  const app = latestApp(seller.sellerApplications);
+
+  res.status(200).json({
+    success: true,
+    data: {
+      shop: {
+        _id: seller._id,
+        username: seller.username,
+        email: seller.email,
+        sellerStatus: seller.sellerStatus,
+        shopName: app?.businessName || `${seller.username}'s Shop`,
+        businessPhone: app?.businessPhone || "—",
+        businessAddress: app?.businessAddress || "—",
+      },
+      products,
+    },
   });
 });

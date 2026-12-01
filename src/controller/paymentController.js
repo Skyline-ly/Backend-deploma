@@ -1,310 +1,334 @@
 import asyncHandler from "express-async-handler";
-import crypto from "node:crypto";
 import mongoose from "mongoose";
-import { Order } from "../model/Order.js";
-import { Payment } from "../model/Payment.js";
+import axios from "axios";
+import Order from "../model/order.js";
+import Product from "../model/product.js";
+import Cart from "../model/cart.js";
+import { BakongKHQR, khqrData, IndividualInfo } from "bakong-khqr";
+import { buildDateRange } from "../util/query.js";
 
-const PURCHASE_URL =
-  "https://checkout-sandbox.payway.com.kh/api/payment-gateway/v1/payments/purchase";
-const CHECK_TRANSACTION_URL =
-  "https://checkout-sandbox.payway.com.kh/api/payment-gateway/v1/payments/check-transaction-2";
 
-function utcTimestamp() {
-  return new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
-}
+const isValidId = (id) => mongoose.isValidObjectId(id);
 
-function getCredentials() {
-  const merchantId = process.env.PAYWAY_MERCHANT_ID;
-  const publicKey = process.env.PAYWAY_PUBLIC_KEY;
-  return {
-    merchantId,
-    publicKey,
-    returnUrl: process.env.PAYWAY_RETURN_URL || "",
-  };
-}
-
-function createHash(value, publicKey) {
-  return crypto.createHmac("sha512", publicKey).update(value).digest("base64");
-}
-
-export const createPayWayPayment = asyncHandler(async (req, res) => {
-  const credentials = getCredentials();
-  if (!credentials.merchantId || !credentials.publicKey) {
-    return res.status(503).json({
-      success: false,
-      message: "PayWay credentials are not configured",
-    });
-  }
-  const { merchantId, publicKey, returnUrl } = credentials;
-
+export const generateKhqrPayment = asyncHandler(async (req, res) => {
   const { orderId } = req.params;
-  if (!mongoose.Types.ObjectId.isValid(orderId)) {
+  if (!isValidId(orderId)) {
     return res.status(400).json({ success: false, message: "Invalid order ID" });
   }
 
-  const order = await Order.findOne({
-    _id: orderId,
-    customer: req.user.userId,
-    paymentMethod: "PayWay",
-  });
-
+  const order = await Order.findOne({ _id: orderId, user: req.user.id });
   if (!order) {
-    return res.status(404).json({
-      success: false,
-      message: "PayWay order not found",
-    });
+    return res.status(404).json({ success: false, message: "Order not found" });
   }
-  if (order.status === "Cancelled" || order.paymentStatus === "Cancelled") {
-    return res.status(409).json({
+
+  if (order.status === "Cancelled") {
+    return res.status(400).json({
       success: false,
       message: "This order has been cancelled",
     });
   }
-  if (order.paymentStatus === "Paid") {
-    return res.status(409).json({
-      success: false,
-      message: "This order has already been paid",
-    });
-  }
-  if (!Number.isFinite(order.totalAmount) || order.totalAmount <= 0) {
+
+  if (order.payment.status === "paid") {
     return res.status(400).json({
       success: false,
-      message: "Order total is not a valid payment amount",
+      message: "Order is already paid",
     });
   }
 
-  const payment = await Payment.findOne({
-    order: order._id,
-    customer: req.user.userId,
-    method: "PayWay",
-  });
-  if (!payment || payment.status !== "Pending") {
-    return res.status(409).json({
-      success: false,
-      message: "This order is not awaiting a PayWay payment",
-    });
-  }
-
-  if (payment.transactionId && payment.gatewayResponse) {
+  if (
+    order.qrCode &&
+    order.qrMd5 &&
+    order.qrExpiration &&
+    Date.now() < new Date(order.qrExpiration).getTime()
+  ) {
     return res.status(200).json({
-      ...payment.gatewayResponse,
-      tran_id: payment.transactionId,
-      amount: payment.amount.toFixed(2),
+      success: true,
+      message: "Active KHQR retrieved",
+      data: {
+        orderId: order._id,
+        orderNo: order.orderNo,
+        qrCode: order.qrCode,
+        qrMd5: order.qrMd5,
+        qrExpiration: order.qrExpiration,
+        totalAmount: order.totalAmount,
+        currency: "USD",
+      },
     });
   }
 
-  const tran_id =
-    payment.transactionId || `PW${order._id.toString().slice(-18)}`;
-  const req_time = Math.floor(Date.now() / 1000).toString();
-  const customerName = order.deliveryInfo?.name?.trim() || "Customer";
-  const [firstname, ...lastNameParts] = customerName.split(/\s+/);
-
-  const fields = {
-    req_time,
-    merchant_id: merchantId,
-    tran_id,
-    amount: order.totalAmount.toFixed(2),
-    items: "",
-    shipping: "0",
-    firstname,
-    lastname: lastNameParts.join(" ") || firstname,
-    email: order.deliveryInfo?.email || "",
-    phone: order.deliveryInfo?.phone || "",
-    type: "",
-    payment_option: "",
-    return_url: returnUrl,
-    cancel_url: "",
-    continue_success_url: "",
-    return_deeplink: "",
-    currency: payment.currency,
-    custom_fields: "",
-    return_params: "",
-    payout: "",
-    lifetime: "30",
-    additional_params: "",
-    google_pay_token: "",
-    skip_success_page: "0",
+  const expirationTimestamp = Date.now() + 3 * 60 * 1000;
+  const optionalData = {
+    currency: khqrData.currency.usd,
+    amount: parseFloat(order.totalAmount),
+    expirationTimestamp,
   };
 
-  const hash = createHash(Object.values(fields).join(""), publicKey);
-  let paywayResponse;
-  try {
-    paywayResponse = await fetch(PURCHASE_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({ ...fields, hash }),
-    });
-  } catch {
-    return res.status(502).json({
+  const individualInfo = new IndividualInfo(
+    process.env.BAKONG_ACCOUNT_USERNAME,
+    process.env.BAKONG_ACCOUNT_NAME,
+    "PHNOM PENH",
+    optionalData
+  );
+
+  const KHQR = new BakongKHQR();
+  const qrData = KHQR.generateIndividual(individualInfo);
+
+  if (!qrData?.data?.qr) {
+    return res.status(500).json({
       success: false,
-      message: "Unable to connect to PayWay to create the payment",
-    });
-  }
-  const responseBody = await paywayResponse.text();
-  let data;
-  try {
-    data = JSON.parse(responseBody);
-  } catch {
-    data = null;
-  }
-
-  if (!data || !paywayResponse.ok || data.status?.code !== "00") {
-    const gatewayStatus = data?.status;
-    return res.status(502).json({
-      success: false,
-      message:
-        gatewayStatus?.message ||
-        `PayWay returned HTTP ${paywayResponse.status} without a successful payment response`,
-      gatewayCode: gatewayStatus?.code || null,
-      gatewayHttpStatus: paywayResponse.status,
+      message: "KHQR generation failed",
     });
   }
 
-  payment.transactionId = tran_id;
-  payment.amount = order.totalAmount;
-  payment.gateway = "ABA PayWay";
-  payment.qrImage = data.qrImage || "";
-  payment.abaPaywayDeeplink = data.abapay_deeplink || "";
-  payment.gatewayResponse = data;
-  await payment.save();
+  order.qrCode = qrData.data.qr;
+  order.qrMd5 = qrData.data.md5;
+  order.qrExpiration = expirationTimestamp;
+  order.payment.reference = qrData.data.md5;
+  order.payment.toAccount = process.env.BAKONG_ACCOUNT_USERNAME || "";
+  order.payment.status = "pending";
+  await order.save();
 
-  return res.status(200).json({
-    ...data,
-    tran_id,
-    amount: order.totalAmount.toFixed(2),
+  res.status(200).json({
+    success: true,
+    message: "KHQR generated",
+    data: {
+      orderId: order._id,
+      orderNo: order.orderNo,
+      qrCode: order.qrCode,
+      qrMd5: order.qrMd5,
+      qrExpiration: order.qrExpiration,
+      totalAmount: order.totalAmount,
+      currency: "USD",
+    },
   });
 });
 
-export const checkPayWayPaymentStatus = asyncHandler(async (req, res) => {
-  const credentials = getCredentials();
-  if (!credentials.merchantId || !credentials.publicKey) {
-    return res.status(503).json({
-      success: false,
-      message: "PayWay credentials are not configured",
+export const checkKhqrPayment = asyncHandler(async (req, res) => {
+  const { orderId } = req.params;
+  if (!isValidId(orderId)) {
+    return res.status(400).json({ success: false, message: "Invalid order ID" });
+  }
+
+  const order = await Order.findOne({ _id: orderId, user: req.user.id });
+  if (!order) {
+    return res.status(404).json({ success: false, message: "Order not found" });
+  }
+
+  if (order.payment.status === "paid") {
+    return res.status(200).json({
+      success: true,
+      paymentStatus: "paid",
+      message: "Payment already confirmed",
+      data: {
+        orderId: order._id,
+        paidAt: order.paidAt,
+        status: order.status,
+      },
     });
   }
-  const { merchantId, publicKey } = credentials;
 
-  const { tran_id } = req.body;
-  if (typeof tran_id !== "string" || !tran_id.trim()) {
+  if (!order.qrMd5) {
     return res.status(400).json({
       success: false,
-      message: "A transaction ID is required",
+      message: "Missing QR MD5 on order. Please generate KHQR again.",
     });
   }
 
-  const payment = await Payment.findOne({
-    transactionId: tran_id.trim(),
-    customer: req.user.userId,
-    method: "PayWay",
-  });
-  if (!payment) {
-    return res.status(404).json({
+  if (
+    order.qrExpiration &&
+    Date.now() > new Date(order.qrExpiration).getTime()
+  ) {
+    order.payment.status = "expired";
+    await order.save();
+
+    return res.status(400).json({
       success: false,
-      message: "Payment transaction not found",
+      message: "QR code has expired",
     });
   }
 
-  if (payment.status !== "Pending") {
-    return res.status(200).json({
-      status: { code: "00" },
-      data: { payment_status: payment.status.toUpperCase() },
-      paymentRecordStatus: payment.status,
-    });
-  }
-
-  const req_time = utcTimestamp();
-  const hash = createHash(
-    `${req_time}${merchantId}${payment.transactionId}`,
-    publicKey
-  );
-  let paywayResponse;
-  try {
-    paywayResponse = await fetch(CHECK_TRANSACTION_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: new URLSearchParams({
-        req_time,
-        merchant_id: merchantId,
-        tran_id: payment.transactionId,
-        hash,
-      }),
-    });
-  } catch {
-    return res.status(502).json({
+  if (
+    !process.env.BAKONG_PROD_BASE_API_URL ||
+    !process.env.BAKONG_ACCESS_TOKEN
+  ) {
+    return res.status(400).json({
       success: false,
-      message: "Unable to connect to PayWay to check payment status",
+      message: "Missing Bakong environment variables",
     });
   }
-  const responseBody = await paywayResponse.text();
+
   let data;
   try {
-    data = JSON.parse(responseBody);
-  } catch {
-    data = null;
+    const checkUrl = `${process.env.BAKONG_PROD_BASE_API_URL}/check_transaction_by_md5`;
+    console.log("Calling Bakong URL:", checkUrl);
+
+    const response = await axios.post(
+      checkUrl,
+      { md5: order.qrMd5 },
+      {
+        headers: {
+          Authorization: `Bearer ${process.env.BAKONG_ACCESS_TOKEN}`,
+        },
+      }
+    );
+    data = response.data;
+    console.log("Bakong check MD5:", order.qrMd5, JSON.stringify(data));
+  } catch (err) {
+    const providerStatus = err.response?.status;
+    const message =
+      providerStatus === 403
+        ? "Bakong rejected the verification request. Check that the access token is valid for the configured Bakong API environment."
+        : err.response?.data?.responseMessage ||
+          "Failed to verify payment with Bakong";
+
+    return res.status(502).json({
+      success: false,
+      message,
+      providerStatus,
+    });
   }
 
-  if (!data || !paywayResponse.ok || data.status?.code !== "00") {
-    const gatewayStatus = data?.status;
+  if (typeof data !== "object" || data === null || !("responseCode" in data)) {
     return res.status(502).json({
       success: false,
       message:
-        gatewayStatus?.message ||
-        `PayWay returned HTTP ${paywayResponse.status} without a successful status response`,
-      gatewayCode: gatewayStatus?.code || null,
-      gatewayHttpStatus: paywayResponse.status,
+        "Invalid non-JSON response from Bakong API. Verify BAKONG_PROD_BASE_API_URL ends with /v1.",
     });
   }
 
-  const gatewayStatus = String(data.data?.payment_status || "").toUpperCase();
-  const paidStatuses = new Set(["APPROVED", "SUCCESS", "PAID", "COMPLETED"]);
-  const failedStatuses = new Set(["FAILED", "DECLINED", "CANCELLED", "EXPIRED"]);
-
-  if (paidStatuses.has(gatewayStatus) && payment.status === "Pending") {
-    const session = await mongoose.startSession();
-    try {
-      await session.withTransaction(async () => {
-        await Payment.updateOne(
-          { _id: payment._id, status: "Pending" },
-          { $set: { status: "Paid", paidAt: new Date() } },
-          { session }
-        );
-        await Order.updateOne(
-          { _id: payment.order, paymentStatus: "Pending" },
-          { $set: { paymentStatus: "Paid" } },
-          { session }
-        );
-      });
-    } finally {
-      await session.endSession();
-    }
-  } else if (failedStatuses.has(gatewayStatus) && payment.status === "Pending") {
-    const failedStatus = gatewayStatus === "CANCELLED" ? "Cancelled" : "Failed";
-    const session = await mongoose.startSession();
-    try {
-      await session.withTransaction(async () => {
-        await Payment.updateOne(
-          { _id: payment._id, status: "Pending" },
-          { $set: { status: failedStatus } },
-          { session }
-        );
-        await Order.updateOne(
-          { _id: payment.order, paymentStatus: "Pending" },
-          { $set: { paymentStatus: failedStatus } },
-          { session }
-        );
-      });
-    } finally {
-      await session.endSession();
-    }
+  if (data.responseCode !== 0 || !data.data?.hash) {
+    return res.status(200).json({
+      success: true,
+      paymentStatus: "pending",
+      message: "Waiting for payment",
+    });
   }
 
-  return res.status(200).json({
-    ...data,
-    paymentRecordStatus: paidStatuses.has(gatewayStatus)
-      ? "Paid"
-      : failedStatuses.has(gatewayStatus)
-        ? gatewayStatus === "CANCELLED" ? "Cancelled" : "Failed"
-        : payment.status,
+  if (Number(data.data.amount) < Number(order.totalAmount)) {
+    return res.status(400).json({
+      success: false,
+      message: "Paid amount does not match order amount",
+    });
+  }
+
+  for (const item of order.items) {
+    const product = await Product.findById(item.product);
+    const variant = product?.variants.id(item.variant);
+    if (!product || !variant || variant.stock < item.quantity) {
+      return res.status(400).json({
+        success: false,
+        message: `Insufficient stock for ${item.name}`,
+      });
+    }
+    variant.stock -= item.quantity;
+    await product.save();
+  }
+
+  const paidAt = new Date();
+  const fromAcc = data.data.fromAccountId || "";
+  order.payment.status = "paid";
+  order.payment.fromAccount = fromAcc;
+  order.payment.toAccount =
+    data.data.toAccountId ||
+    order.payment.toAccount ||
+    process.env.BAKONG_ACCOUNT_USERNAME ||
+    "";
+  order.payment.payerAccount = fromAcc;
+  order.payment.transactionId = data.data.hash;
+  order.payment.providerResponse = data.data;
+  order.payment.paidAt = paidAt;
+  order.paidAt = paidAt;
+  order.status = "Paid";
+  await order.save();
+
+  await Cart.updateOne({ user: req.user.id }, { $set: { items: [] } });
+
+  res.status(200).json({
+    success: true,
+    paymentStatus: "paid",
+    message: "Online payment completed",
+    data: {
+      orderId: order._id,
+      transactionId: data.data.hash,
+      paidAt: order.paidAt,
+      status: order.status,
+    },
+  });
+});
+export const getAllPaymentsAdmin = asyncHandler(async (req, res) => {
+  const filter = {};
+  if (req.query.status) filter["payment.status"] = req.query.status;
+  if (req.query.payoutStatus) filter.payoutStatus = req.query.payoutStatus;
+
+  const { range, error } = buildDateRange(
+    req.query.startDate,
+    req.query.endDate
+  );
+  if (error) {
+    return res.status(400).json({ success: false, message: error });
+  }
+  if (range) {
+    filter.$or = [
+      { paidAt: range },
+      { paidAt: null, createdAt: range },
+    ];
+  }
+
+  const orders = await Order.find(filter)
+    .select(
+      "orderNo user seller totalAmount status payment deliveryProof payoutStatus payoutPaidAt paidAt createdAt"
+    )
+    .populate("user", "username email")
+    .populate("seller", "username email sellerBankInfo")
+    .sort("-createdAt");
+
+  res.status(200).json({ success: true, data: orders });
+});
+
+export const markCustomerRefunded = asyncHandler(async (req, res) => {
+  const order = await Order.findById(req.params.orderId);
+  if (!order) {
+    return res.status(404).json({ success: false, message: "Order not found" });
+  }
+
+  if (order.payment.status !== "refund_pending") {
+    return res.status(400).json({
+      success: false,
+      message: "This order is not awaiting a customer refund",
+    });
+  }
+
+  order.payment.status = "refunded";
+  order.payment.refundedAt = new Date();
+  await order.save();
+
+  res.status(200).json({
+    success: true,
+    message: "Customer refund marked as completed",
+    data: order,
+  });
+});
+
+export const markSellerPaid = asyncHandler(async (req, res) => {
+  const order = await Order.findById(req.params.orderId);
+  if (!order) {
+    return res.status(404).json({ success: false, message: "Order not found" });
+  }
+
+  if (order.status !== "Completed" || order.payoutStatus !== "ready_for_payout") {
+    return res.status(400).json({
+      success: false,
+      message: "Order must be Completed with delivery proof before payout",
+    });
+  }
+
+  order.payoutStatus = "paid";
+  order.payoutPaidAt = new Date();
+  await order.save();
+
+  res.status(200).json({
+    success: true,
+    message: "Seller payout marked as paid",
+    data: order,
   });
 });

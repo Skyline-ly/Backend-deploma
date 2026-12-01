@@ -1,257 +1,100 @@
-
-import asynhandler from 'express-async-handler'
-import { Brand } from '../model/Brand.js'
-import { applyCreatedAtRange, getCreatedAtRange } from "../utils/dateRange.js";
-
-
-export const createBrand= asynhandler(async(req,res)=>{
-    const {name,category,subCategory}=req.body
-    if(typeof name !== "string" || !name.trim() ||
-        !req.file?.path ||
-        !category || !subCategory){
-        return res.status(400).json({
-            success: false,
-            message:'All fields are required'
-        })
-    }
-    const analy=name.trim().toLowerCase();
-
-    const isExite= await Brand.findOne({name:analy,category,subCategory})
-    
-    if(isExite){
-        return res.status(409).json({
-            success: false,
-            message:"Brand already exists"
-        })
-    }
-    let brand
-    try {
-        brand=await Brand.create({
-            name:analy,
-            image: {
-                url: req.file.path,
-                publicId: req.file.filename
-            },
-            category,
-            subCategory,
-            createdBy:req.user.userId
-        })
-    } catch (error) {
-        if (error.code === 11000) {
-            return res.status(409).json({
-                success: false,
-                message:"Brand already exists for this category and subcategory"
-            })
-        }
-        throw error
-    }
-
-    return res.status(201).json({
-        success: true,
-        message:"Brand created successfully",
-        data:{
-            brandId:brand._id,
-            brandname:brand.name,
-            brandImage:brand.image,
-            category:brand.category,
-            subCategory:brand.subCategory,
-            createdBy:brand.createdBy,
-        }
-    })
-})
+import asyncHandler from "express-async-handler";
+import mongoose from "mongoose";
+import Brand from "../model/brand.js";
 
 
-export const updateBrand=asynhandler(async(req,res)=>{
+export const getPublicBrands = asyncHandler(async (req, res) => {
+  const filter = { isActive: true };
+  if (req.query.productType && mongoose.isValidObjectId(req.query.productType)) {
+    filter.$or = [
+      { productType: req.query.productType },
+      { productType: null },
+    ];
+  }
 
-    const {id}=req.params
-    const {category,name,subCategory}=req.body
+  const brands = await Brand.find(filter)
+    .populate("productType", "name")
+    .sort("name");
 
-    if (req.body.image !== undefined) {
-        return res.status(400).json({
-            success: false,
-            message: "Upload the image as a file using the image field"
-        })
-    }
+  res.status(200).json({ success: true, data: brands });
+});
 
-    const brand=await Brand.findById(id)
 
-    if(!brand){
-        return res.status(404).json({
-            success: false,
-            message:'Brand not found'
-        })
-    }
+export const getAllBrandsAdmin = asyncHandler(async (req, res) => {
+  const brands = await Brand.find()
+    .populate("productType", "name")
+    .sort("-createdAt");
 
-    if(name !==undefined){
-        if (typeof name !== "string" || !name.trim()) {
-            return res.status(400).json({
-                success: false,
-                message: "Brand name cannot be empty"
-            })
-        }
-        brand.name=name.trim().toLowerCase()
-    }
-    if(category !==undefined){
-        brand.category=category
-    }
-    if(subCategory !==undefined){
-        brand.subCategory=subCategory
-    }
-    if(req.file?.path){
-        brand.image = {
-            url: req.file.path,
-            publicId: req.file.filename
-        }
-    }
-    await brand.save()
+  res.status(200).json({ success: true, data: brands });
+});
 
-    return res.status(200).json({
-        success: true,
-        message:'Brand updated successfully',
-        data:brand
-    })
 
-})
-export const getBrand=asynhandler(async(req,res)=>{
-    const {page=1,limit=10,category,subCategory,search}=req.query
+export const createBrand = asyncHandler(async (req, res) => {
+  const { name, productType, specFields } = req.body;
 
-    const query={isActive:true}
+  if (!name?.trim()) {
+    return res
+      .status(400)
+      .json({ success: false, message: "Brand name is required" });
+  }
 
-    if(search){
-        query.name={$regex:search,$options:'i'}
-    }
-    if(category){
-        query.category=category
-    }
-    if(subCategory){
-        query.subCategory=subCategory
-    }
-    const result=await Brand.paginate(query,{
-        page,
-        limit,
-        populate: [
-            { path: "category", select: "name" },
-            { path: "subCategory", select: "name" }
-        ]
-    })
+  const exists = await Brand.findOne({
+    name: { $regex: `^${name.trim()}$`, $options: "i" },
+  });
+  if (exists) {
+    return res
+      .status(409)
+      .json({ success: false, message: "Brand already exists" });
+  }
 
-    return res.status(200).json({
-        success: true,
-        count: result.totalDocs,
-        data: result.docs,
-        pagination: { 
-            totalDocs: result.totalDocs,
-            totalPages: result.totalPages,
-            page: result.page,
-            limit: result.limit,
-            hasNextPage: result.hasNextPage,
-            hasPrevPage: result.hasPrevPage
-        }
-    })
-})
+  const cleanedSpecs = Array.isArray(specFields)
+    ? specFields.map((s) => String(s).trim()).filter(Boolean)
+    : [];
 
-export const getAdminBrands=asynhandler(async(req,res)=>{
-    const {page=1,limit=20,category,subCategory,search}=req.query
-    const query={}
-    const { range, error } = getCreatedAtRange(req.query)
-    if(error){
-        return res.status(400).json({ success:false, message:error })
-    }
+  const brand = await Brand.create({
+    name: name.trim(),
+    productType: mongoose.isValidObjectId(productType) ? productType : null,
+    specFields: cleanedSpecs,
+  });
 
-    if(typeof search === 'string' && search.trim()){
-        query.name={$regex:search.trim(),$options:'i'}
-    }
-    if(category){
-        query.category=category
-    }
-    if(subCategory){
-        query.subCategory=subCategory
-    }
-    applyCreatedAtRange(query, range)
-    
+  res.status(201).json({
+    success: true,
+    message: "Brand created successfully",
+    data: brand,
+  });
+});
 
-    const result=await Brand.paginate(query,{
-        page,
-        limit,
-        sort:{createdAt:-1},
-        populate: [
-            { path: "category", select: "name" },
-            
-        ]
-    })
 
-    return res.status(200).json({
-        success: true,
-        count: result.totalDocs,
-        data: result.docs,
-        pagination: {
-            totalDocs: result.totalDocs,
-            totalPages: result.totalPages,
-            page: result.page,
-            limit: result.limit,
-            hasNextPage: result.hasNextPage,
-            hasPrevPage: result.hasPrevPage
-        }
-    })
-})
+export const updateBrand = asyncHandler(async (req, res) => {
+  const { name, productType, specFields, isActive } = req.body;
+  const brand = await Brand.findById(req.params.id);
 
-export const restoreBrand=asynhandler(async(req,res)=>{
-    const brand=await Brand.findById(req.params.id)
+  if (!brand) {
+    return res.status(404).json({ success: false, message: "Brand not found" });
+  }
 
-    if(!brand){
-        return res.status(404).json({
-            success:false,
-            message:"Brand not found"
-        })
-    }
+  if (name?.trim()) brand.name = name.trim();
+  if (productType !== undefined) {
+    brand.productType = mongoose.isValidObjectId(productType)
+      ? productType
+      : null;
+  }
+  if (Array.isArray(specFields)) {
+    brand.specFields = specFields.map((s) => String(s).trim()).filter(Boolean);
+  }
+  if (typeof isActive === "boolean") brand.isActive = isActive;
 
-    brand.isActive=true
-    await brand.save()
+  await brand.save();
+  res
+    .status(200)
+    .json({ success: true, message: "Brand updated", data: brand });
+});
 
-    return res.status(200).json({
-        success:true,
-        message:"Brand restored successfully",
-        data:brand
-    })
-})
 
-export const getBrandById=asynhandler(async(req,res)=>{
-    const {id}=req.params
-    
-    const brand=await Brand.findOne({_id:id,isActive:true})
-
-    if(!brand){
-        return res.status(404).json({
-            success:false,
-            message:'brand not found'
-        })
-    }
-    return res.status(200).json({
-        success:true,
-        data:brand
-    })
-})
-
-export const deleteBrand=asynhandler(async (req, res) => {
-
-        const { id } = req.params;
-
-        const brand = await Brand.findById(id);
-
-        if (!brand) {
-            return res.status(404).json({
-                success: false,
-                message: "Brand not found"
-            });
-        }
-
-        brand.isActive = false;
-
-        await brand.save();
-
-        return res.status(200).json({
-            success: true,
-            message: "Brand deactivated successfully",
-            data: brand
-        });
-})
+export const deleteBrand = asyncHandler(async (req, res) => {
+  const brand = await Brand.findByIdAndDelete(req.params.id);
+  if (!brand) {
+    return res.status(404).json({ success: false, message: "Brand not found" });
+  }
+  res.status(200).json({ success: true, message: "Brand deleted" });
+});

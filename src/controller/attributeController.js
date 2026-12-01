@@ -1,271 +1,115 @@
 import asyncHandler from "express-async-handler";
 import mongoose from "mongoose";
+import Attributes from "../model/attribute.js";
+import ProductType from "../model/productType.js";
+import { createSlug } from "../util/variantHelper.js";
+import { buildDateRange,isAllowedSort } from "../util/query.js";
 
-import { Attribute } from "../model/Attribute.js";
-import { Subcategory } from "../model/Subcategory.js";
-import { applyCreatedAtRange, getCreatedAtRange } from "../utils/dateRange.js";
-
-const ALLOWED_INPUT_TYPES = [
-  "text",
-  "number",
-  "select",
-  "multiselect",
-  "boolean",
-];
-
-function validateOptions(options, inputType) {
-  if (!Array.isArray(options)) {
-    return { error: "Options must be an array" };
-  }
-
-  if (options.some((option) => typeof option !== "string")) {
-    return { error: "Every option must be a string" };
-  }
-
-  const cleanedOptions = [
-    ...new Set(options.map((option) => option.trim()).filter(Boolean)),
-  ];
-
-  if (
-    ["select", "multiselect"].includes(inputType) &&
-    cleanedOptions.length === 0
-  ) {
-    return {
-      error: "Select and multiselect attributes require at least one option",
-    };
-  }
-
-  return { options: cleanedOptions };
-}
-
-function validKey(key) {
-  return (
-    typeof key === "string" &&
-    /^[a-z][a-z0-9_]*$/.test(key.trim().toLowerCase())
-  );
-}
+const sanitizeOptions = (options) => {
+  if (!Array.isArray(options)) return [];
+  return [...new Set(options.map((o) => String(o).trim()).filter(Boolean))];
+};
 
 export const createAttribute = asyncHandler(async (req, res) => {
-  const {
-    name,
-    key,
-    subCategory,
-    inputType = "text",
-    options = [],
-    isRequired = false,
-    isFilterable = false,
-    isVariant = false,
-  } = req.body;
+  const { name, code, inputType = "select", options = [] } = req.body;
 
-  if (
-    typeof name !== "string" ||
-    !name.trim() ||
-    !validKey(key) ||
-    !subCategory
-  ) {
+  if (!name?.trim()) {
     return res.status(400).json({
       success: false,
-      message: "Valid name, key and subcategory are required",
+      message: "Attribute name is required",
     });
   }
 
-  if (!mongoose.Types.ObjectId.isValid(subCategory)) {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid subcategory ID",
-    });
-  }
+  const finalCode = code ? createSlug(code) : createSlug(name);
 
-  if (!ALLOWED_INPUT_TYPES.includes(inputType)) {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid attribute input type",
-    });
-  }
-
-  for (const value of [isRequired, isFilterable, isVariant]) {
-    if (typeof value !== "boolean") {
-      return res.status(400).json({
-        success: false,
-        message: "Attribute settings must be true or false",
-      });
-    }
-  }
-
-  const optionResult = validateOptions(options, inputType);
-
-  if (optionResult.error) {
-    return res.status(400).json({
-      success: false,
-      message: optionResult.error,
-    });
-  }
-
-  const subcategory = await Subcategory.findOne({
-    _id: subCategory,
-    isActive: true,
-  });
-
-  if (!subcategory) {
-    return res.status(404).json({
-      success: false,
-      message: "Active subcategory not found",
-    });
-  }
-
-  const normalizedKey = key.trim().toLowerCase();
-
-  const existing = await Attribute.findOne({
-    subCategory,
-    key: normalizedKey,
+  const existing = await Attributes.findOne({
+    code: finalCode,
+    deletedAt: null,
   });
 
   if (existing) {
     return res.status(409).json({
       success: false,
-      message: "This attribute key already exists in this subcategory",
+      message: "Attribute with this code already exists",
     });
   }
 
-  try {
-    const attribute = await Attribute.create({
-      name: name.trim(),
-      key: normalizedKey,
-      subCategory,
-      inputType,
-      options: optionResult.options,
-      isRequired,
-      isFilterable,
-      isVariant,
-      createdBy: req.user.userId,
-    });
-
-    return res.status(201).json({
-      success: true,
-      message: "Attribute created successfully",
-      data: attribute,
-    });
-  } catch (error) {
-    // Also handles duplicate-key races from the unique database index.
-    if (error.code === 11000) {
-      return res.status(409).json({
-        success: false,
-        message: "This attribute key already exists in this subcategory",
-      });
-    }
-
-    throw error;
-  }
-});
-
-export const getAllAttributes = asyncHandler(async (req, res) => {
-  const page = Number(req.query.page ?? 1);
-  const limit = Number(req.query.limit ?? 10);
-  const { subCategory, isActive } = req.query;
-
-  if (
-    !Number.isSafeInteger(page) ||
-    !Number.isSafeInteger(limit) ||
-    page < 1 ||
-    limit < 1 ||
-    limit > 100
-  ) {
+  const allowedTypes = ["text", "select", "color", "number"];
+  if (!allowedTypes.includes(inputType)) {
     return res.status(400).json({
       success: false,
-      message: "Invalid pagination values",
+      message: `inputType must be one of: ${allowedTypes.join(", ")}`,
     });
   }
 
-  const query = {};
-  const { range, error } = getCreatedAtRange(req.query);
-  if (error) {
-    return res.status(400).json({ success: false, message: error });
-  }
-  applyCreatedAtRange(query, range);
+  const attribute = await Attributes.create({
+    name: name.trim(),
+    code: finalCode,
+    inputType,
+    options: inputType === "select" ? sanitizeOptions(options) : [],
+  });
 
-  if (subCategory) {
-    if (!mongoose.Types.ObjectId.isValid(subCategory)) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid subcategory ID",
-      });
-    }
-
-    query.subCategory = subCategory;
-  }
-
-  if (isActive !== undefined) {
-    if (!["true", "false"].includes(isActive)) {
-      return res.status(400).json({
-        success: false,
-        message: "isActive must be true or false",
-      });
-    }
-
-    query.isActive = isActive === "true";
-  }
-
-  const skip = (page - 1) * limit;
-
-  const [attributes, totalDocs] = await Promise.all([
-    Attribute.find(query)
-      .populate("subCategory", "name category")
-      .populate("createdBy", "name")
-      .sort({ createdAt: -1 })
-      .skip(skip)
-      .limit(limit),
-
-    Attribute.countDocuments(query),
-  ]);
-
-  return res.status(200).json({
+  res.status(201).json({
     success: true,
-    data: attributes,
-    pagination: {
-      totalDocs,
-      totalPages: Math.ceil(totalDocs / limit),
-      page,
-      limit,
-      hasNextPage: skip + attributes.length < totalDocs,
-      hasPrevPage: page > 1,
-    },
+    message: "Attribute created successfully",
+    data: attribute,
   });
 });
 
-export const getSellerAttributes = asyncHandler(async (req, res) => {
-  const { subCategory } = req.query;
+export const getAttributes = asyncHandler(async (req, res) => {
+  const { isActive, search = "", inputType } = req.query;
+  const sort = req.query.sort || "-createdAt";
+  const allowedTypes = ["text", "select", "color", "number"];
 
-  if (
-    typeof subCategory !== "string" ||
-    !mongoose.Types.ObjectId.isValid(subCategory)
-  ) {
+  if (!isAllowedSort(req.query.sort, ["name", "code", "createdAt"])) {
     return res.status(400).json({
       success: false,
-      message: "A valid subcategory ID is required",
+      message: "Sort must be name, code, or createdAt.",
     });
   }
-
-  const subcategory = await Subcategory.findOne({
-    _id: subCategory,
-    isActive: true,
-  }).select("_id");
-
-  if (!subcategory) {
-    return res.status(404).json({
+  if (inputType !== undefined && !allowedTypes.includes(inputType)) {
+    return res.status(400).json({
       success: false,
-      message: "Active subcategory not found",
+      message: `inputType must be one of: ${allowedTypes.join(", ")}`,
     });
   }
 
-  const attributes = await Attribute.find({
-    subCategory,
-    isActive: true,
-  })
-    .select("name key inputType options isRequired isVariant")
-    .sort({ name: 1 });
+  const filter = {};
 
-  return res.status(200).json({
+  if (isActive === "true") {
+    filter.isActive = true;
+    filter.deletedAt = null;
+  } else if (isActive === "false") {
+    filter.isActive = false;
+    filter.deletedAt = { $ne: null };
+  } else {
+    filter.isActive = true;
+    filter.deletedAt = null;
+  }
+
+  if (search.trim()) {
+    filter.$or = [
+      { name: { $regex: search.trim(), $options: "i" } },
+      { code: { $regex: search.trim(), $options: "i" } },
+    ];
+  }
+
+  if (inputType) filter.inputType = inputType;
+
+  const { range, error } = buildDateRange(
+    req.query.startDate,
+    req.query.endDate
+  );
+  if (error) {
+    return res.status(400).json({ success: false, message: error });
+  }
+  if (range) filter.createdAt = range;
+
+  const attributes = await Attributes.find(filter).sort(sort);
+
+  res.status(200).json({
     success: true,
+    message: "Attributes fetched successfully",
     data: attributes,
   });
 });
@@ -273,197 +117,160 @@ export const getSellerAttributes = asyncHandler(async (req, res) => {
 export const getAttributeById = asyncHandler(async (req, res) => {
   const { id } = req.params;
 
-  if (!mongoose.Types.ObjectId.isValid(id)) {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid attribute ID",
-    });
+  if (!mongoose.isValidObjectId(id)) {
+    return res.status(400).json({ success: false, message: "Invalid attribute ID" });
   }
 
-  const attribute = await Attribute.findById(id)
-    .populate("subCategory", "name category")
-    .populate("createdBy", "name");
+  const attribute = await Attributes.findOne({ _id: id, deletedAt: null });
 
   if (!attribute) {
-    return res.status(404).json({
-      success: false,
-      message: "Attribute not found",
-    });
+    return res.status(404).json({ success: false, message: "Attribute not found" });
   }
 
-  return res.status(200).json({
+  res.status(200).json({
     success: true,
+    message: "Attribute fetched successfully",
     data: attribute,
   });
 });
 
 export const updateAttribute = asyncHandler(async (req, res) => {
   const { id } = req.params;
+  const { name, code, inputType, options, isActive } = req.body;
 
-  if (!mongoose.Types.ObjectId.isValid(id)) {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid attribute ID",
-    });
+  if (!mongoose.isValidObjectId(id)) {
+    return res.status(400).json({ success: false, message: "Invalid attribute ID" });
   }
 
-  const attribute = await Attribute.findById(id);
-
+  const attribute = await Attributes.findOne({ _id: id, deletedAt: null });
   if (!attribute) {
-    return res.status(404).json({
-      success: false,
-      message: "Attribute not found",
-    });
+    return res.status(404).json({ success: false, message: "Attribute not found" });
   }
 
-  const {
-    name,
-    key,
-    subCategory,
-    inputType,
-    options,
-    isRequired,
-    isFilterable,
-    isVariant,
-  } = req.body;
-
-  const nextName = name === undefined ? attribute.name : name;
-  const nextKey =
-    key === undefined ? attribute.key : key;
-  const nextSubCategory =
-    subCategory === undefined
-      ? attribute.subCategory.toString()
-      : subCategory;
-  const nextInputType = inputType ?? attribute.inputType;
-  const nextOptions = options ?? attribute.options;
-
-  if (typeof nextName !== "string" || !nextName.trim()) {
-    return res.status(400).json({
-      success: false,
-      message: "Attribute name cannot be empty",
-    });
+  if (name !== undefined) {
+    if (!name.trim()) {
+      return res.status(400).json({ success: false, message: "Name cannot be empty" });
+    }
+    attribute.name = name.trim();
   }
 
-  if (!validKey(nextKey)) {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid attribute key",
+  if (code !== undefined) {
+    const finalCode = createSlug(code);
+    const existing = await Attributes.findOne({
+      code: finalCode,
+      _id: { $ne: id },
+      deletedAt: null,
     });
+    if (existing) {
+      return res.status(409).json({ success: false, message: "Attribute code already exists" });
+    }
+    attribute.code = finalCode;
   }
 
-  if (!mongoose.Types.ObjectId.isValid(nextSubCategory)) {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid subcategory ID",
-    });
-  }
-
-  if (!ALLOWED_INPUT_TYPES.includes(nextInputType)) {
-    return res.status(400).json({
-      success: false,
-      message: "Invalid attribute input type",
-    });
-  }
-
-  for (const value of [isRequired, isFilterable, isVariant]) {
-    if (value !== undefined && typeof value !== "boolean") {
+  if (inputType !== undefined) {
+    const allowedTypes = ["text", "select", "color", "number"];
+    if (!allowedTypes.includes(inputType)) {
       return res.status(400).json({
         success: false,
-        message: "Attribute settings must be true or false",
+        message: `inputType must be one of: ${allowedTypes.join(", ")}`,
       });
+    }
+    attribute.inputType = inputType;
+    if (inputType !== "select") {
+      attribute.options = [];
     }
   }
 
-  const optionResult = validateOptions(nextOptions, nextInputType);
-
-  if (optionResult.error) {
-    return res.status(400).json({
-      success: false,
-      message: optionResult.error,
-    });
+  if (options !== undefined && attribute.inputType === "select") {
+    attribute.options = sanitizeOptions(options);
   }
 
-  const subcategory = await Subcategory.findOne({
-    _id: nextSubCategory,
-    isActive: true,
-  });
+  if (isActive !== undefined) attribute.isActive = isActive;
 
-  if (!subcategory) {
-    return res.status(404).json({
-      success: false,
-      message: "Active subcategory not found",
-    });
-  }
+  await attribute.save();
 
-  const normalizedKey = nextKey.trim().toLowerCase();
-
-  const duplicate = await Attribute.findOne({
-    _id: { $ne: id },
-    subCategory: nextSubCategory,
-    key: normalizedKey,
-  });
-
-  if (duplicate) {
-    return res.status(409).json({
-      success: false,
-      message: "This attribute key already exists in this subcategory",
-    });
-  }
-
-  attribute.name = nextName.trim();
-  attribute.key = normalizedKey;
-  attribute.subCategory = nextSubCategory;
-  attribute.inputType = nextInputType;
-  attribute.options = optionResult.options;
-
-  if (isRequired !== undefined) attribute.isRequired = isRequired;
-  if (isFilterable !== undefined) attribute.isFilterable = isFilterable;
-  if (isVariant !== undefined) attribute.isVariant = isVariant;
-
-  try {
-    await attribute.save();
-  } catch (error) {
-    if (error.code === 11000) {
-      return res.status(409).json({
-        success: false,
-        message: "This attribute key already exists in this subcategory",
-      });
-    }
-
-    throw error;
-  }
-
-  return res.status(200).json({
+  res.status(200).json({
     success: true,
     message: "Attribute updated successfully",
     data: attribute,
   });
 });
 
-export const deleteAttribute = asyncHandler(async (req, res) => {
+export const softDeleteAttribute = asyncHandler(async (req, res) => {
   const { id } = req.params;
 
-  if (!mongoose.Types.ObjectId.isValid(id)) {
+  if (!mongoose.isValidObjectId(id)) {
+    return res.status(400).json({ success: false, message: "Invalid attribute ID" });
+  }
+
+  const usedCount = await ProductType.countDocuments({
+    "attributes.attribute": id,
+    deletedAt: null,
+  });
+
+  if (usedCount > 0) {
     return res.status(400).json({
       success: false,
-      message: "Invalid attribute ID",
+      message: `Cannot move to trash. This attribute is still used in ${usedCount} product type(s). Please remove it from product types first.`,
     });
   }
 
-  const attribute = await Attribute.findById(id);
+  const attribute = await Attributes.findOneAndUpdate(
+    { _id: id, deletedAt: null },
+    { isActive: false, deletedAt: new Date() },
+    { new: true }
+  );
 
   if (!attribute) {
     return res.status(404).json({
       success: false,
-      message: "Attribute not found",
+      message: "Attribute not found or already in trash",
     });
   }
 
-  attribute.isActive = false;
-  await attribute.save();
-
-  return res.status(200).json({
+  res.status(200).json({
     success: true,
-    message: "Attribute deactivated successfully",
+    message: "Attribute moved to trash",
+    data: attribute,
+  });
+});
+
+export const restoreAttribute = asyncHandler(async (req, res) => {
+  const { id } = req.params;
+
+  if (!mongoose.isValidObjectId(id)) {
+    return res.status(400).json({ success: false, message: "Invalid attribute ID" });
+  }
+
+  const trashedAttr = await Attributes.findOne({
+    _id: id,
+    deletedAt: { $ne: null },
+  });
+  if (!trashedAttr) {
+    return res.status(404).json({
+      success: false,
+      message: "Deleted attribute not found",
+    });
+  }
+
+  const codeConflict = await Attributes.findOne({
+    code: trashedAttr.code,
+    deletedAt: null,
+  });
+  if (codeConflict) {
+    return res.status(409).json({
+      success: false,
+      message: `Cannot restore: active attribute "${codeConflict.name}" already uses code "${trashedAttr.code}".`,
+    });
+  }
+
+  trashedAttr.isActive = true;
+  trashedAttr.deletedAt = null;
+  await trashedAttr.save();
+
+  res.status(200).json({
+    success: true,
+    message: "Attribute restored successfully",
+    data: trashedAttr,
   });
 });

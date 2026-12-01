@@ -1,233 +1,140 @@
-
 import asyncHandler from "express-async-handler";
 import mongoose from "mongoose";
+import Cart from "../model/cart.js";
+import Product from "../model/product.js";
 
-import { Product } from "../model/Product.js";
-import { Cart } from "../model/cart.js";
-import { User } from "../model/User.js";
+const isValidId = (id) => mongoose.isValidObjectId(id);
 
-
-export const addCartItem = asyncHandler(async (req, res) => {
-  const { productId, variantId, quantity = 1 } = req.body;
-
-  const userId = req.user.userId;
-
-
-  if (!userId) {
-    return res.status(401).json({
-      success: false,
-      message: "Unauthorized",
-    });
-  }
-
-
-  if (!mongoose.Types.ObjectId.isValid(productId)) {
-    return res.status(400).json({
-      success: false,
-      message: "A valid product ID is required",
-    });
-  }
-
-
-  if (!Number.isInteger(quantity) || quantity < 1) {
-    return res.status(400).json({
-      success: false,
-      message: "Quantity must be at least 1",
-    });
-  }
-
- 
-  const product = await Product.findOne({
-    _id: productId,
-    isActive: true,
-    approvalStatus: { $in: ["approved", null] },
-  });
-
-  if (!product) {
-    return res.status(404).json({
-      success: false,
-      message: "Product not found",
-    });
-  }
-
-  const approvedSeller = await User.exists({
-    _id: product.seller,
-    role: "seller",
-    sellerStatus: "approved",
-    isActive: true,
-  });
-
-  if (!approvedSeller) {
-    return res.status(404).json({
-      success: false,
-      message: "Product not found",
-    });
-  }
-
-
-  let variant;
-  let availableStock;
-
-  if (product.variants.length > 0) {
-    if (!mongoose.Types.ObjectId.isValid(variantId)) {
-      return res.status(400).json({
-        success: false,
-        message: "A valid variant ID is required for this product",
-      });
-    }
-
-    variant = product.variants.id(variantId);
-    if (!variant) {
-      return res.status(404).json({
-        success: false,
-        message: "Variant is not related to this product",
-      });
-    }
-    availableStock = variant.stock;
-  } else {
-    if (variantId) {
-      return res.status(400).json({
-        success: false,
-        message: "This product does not have variants",
-      });
-    }
-    availableStock = product.stock;
-  }
-
-  if (availableStock < quantity) {
-    return res.status(400).json({
-      success: false,
-      message: `Only ${availableStock} items available`,
-    });
-  }
-
-
-  let cart = await Cart.findOne({
-    customer: userId,
-  });
-
-
-  if (!cart) {
-    cart = new Cart({
-      customer: userId,
-      items: [],
-    });
-  }
-
- 
-  const existingItem = cart.items.find(
-    (item) =>
-      item.product.toString() === productId.toString() &&
-    (item.variantId?.toString() ?? null) === (variantId?.toString() ?? null)
-  );
-
-  if (existingItem) {
-    const newQuantity = existingItem.quantity + quantity;
-
-
-    if (newQuantity > availableStock) {
-      return res.status(400).json({
-        success: false,
-        message: `Only ${availableStock} items available`,
-      });
-    }
-
-    existingItem.quantity = newQuantity;
-  } else {
-    
-    cart.items.push({
-      product: productId,
-      ...(variantId ? { variantId } : {}),
-      quantity,
-    });
-  }
-
-  await cart.save();
-
-  return res.status(200).json({
-    success: true,
-    message: "Product added to cart",
-    data: cart,
-  });
-});
-
-
-
-export const getCartItems = asyncHandler(async (req, res) => {
-  const userId = req.user.userId;
-
-  const cart = await Cart.findOne({
-    customer: userId,
-  }).populate({
+export const getMyCart = asyncHandler(async (req, res) => {
+  const cart = await Cart.findOne({ user: req.user.id }).populate({
     path: "items.product",
-    select:
-      "name basePrice discountPrice images variants seller condition",
-    populate: {
-      path: "seller",
-      select: "name sellerStatus",
-    },
+    select: "name slug options variants isActive deletedAt status",
   });
-
 
   if (!cart) {
     return res.status(200).json({
       success: true,
-      message: "Cart is empty",
-      data: {
-        customer: userId,
-        items: [],
-      },
+      data: { items: [], totalItems: 0, totalPrice: 0 },
     });
   }
 
-  return res.status(200).json({
+  let changed = false;
+  let totalItems = 0;
+  let totalPrice = 0;
+  const formattedItems = [];
+  const validItems = [];
+
+  for (const item of cart.items) {
+    const product = item.product;
+
+    const isValidProduct =
+      product &&
+      !product.deletedAt &&
+      product.isActive !== false &&
+      ["approved", "published"].includes(product.status);
+
+    if (!isValidProduct) {
+      changed = true;
+      continue;
+    }
+
+    const variant = product.variants.id(item.variant);
+    if (!variant || variant.isActive === false) {
+      changed = true;
+      continue;
+    }
+
+    let itemImage = variant.image?.url ? variant.image : null;
+
+    if (!itemImage && product.options?.length) {
+      for (const opt of product.options) {
+        const comboMatch = (variant.combination || []).find(
+          (c) => String(c.attribute) === String(opt.attribute)
+        );
+
+        if (comboMatch) {
+          const valObj = (opt.values || []).find(
+            (v) => v.value === comboMatch.value && v.image?.url
+          );
+
+          if (valObj) {
+            itemImage = valObj.image;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!itemImage && product.options?.length) {
+      for (const opt of product.options) {
+        const firstImg = (opt.values || []).find((v) => v.image?.url);
+        if (firstImg) {
+          itemImage = firstImg.image;
+          break;
+        }
+      }
+    }
+
+    const itemTotal = Number(variant.price) * Number(item.quantity);
+    totalItems += item.quantity;
+    totalPrice += itemTotal;
+
+    formattedItems.push({
+      _id: item._id,
+      productId: product._id,
+      name: product.name,
+      slug: product.slug,
+      variantId: variant._id,
+      combination: variant.combination,
+      image: itemImage,
+      price: variant.price,
+      stock: variant.stock,
+      quantity: item.quantity,
+      subtotal: Number(itemTotal.toFixed(2)),
+    });
+
+    validItems.push(item);
+  }
+
+  if (changed) {
+    cart.items = validItems;
+    await cart.save();
+  }
+
+  res.status(200).json({
     success: true,
-    data: cart,
+    data: {
+      items: formattedItems,
+      totalItems,
+      totalPrice: Number(totalPrice.toFixed(2)),
+    },
   });
 });
 
+export const addToCart = asyncHandler(async (req, res) => {
+  const { productId, variantId, quantity = 1 } = req.body;
 
-export const updateCartItem = asyncHandler(async (req, res) => {
-  const { id } = req.params;
-  const { quantity } = req.body;
-
-  const userId = req.user.userId;
-
-
-  if (!Number.isInteger(quantity) || quantity < 1) {
+  if (!productId || !variantId) {
     return res.status(400).json({
       success: false,
-      message: "Quantity must be at least 1",
+      message: "productId and variantId are required",
     });
   }
 
-
-  const cart = await Cart.findOne({
-    customer: userId,
-  });
-
-  if (!cart) {
-    return res.status(404).json({
+  if (!isValidId(productId) || !isValidId(variantId)) {
+    return res.status(400).json({
       success: false,
-      message: "Cart not found",
+      message: "Invalid product or variant ID",
     });
   }
 
-
-  const item = cart.items.id(id);
-
-  if (!item) {
-    return res.status(404).json({
-      success: false,
-      message: "Item not found in cart",
-    });
-  }
-
+  const qty = Math.max(1, Number(quantity) || 1);
 
   const product = await Product.findOne({
-    _id: item.product,
+    _id: productId,
+    status: { $in: ["approved", "published"] },
+    deletedAt: null,
     isActive: true,
-    approvalStatus: { $in: ["approved", null] },
   });
 
   if (!product) {
@@ -237,59 +144,145 @@ export const updateCartItem = asyncHandler(async (req, res) => {
     });
   }
 
+  const variant = product.variants.id(variantId);
 
-  let availableStock;
-  if (product.variants.length > 0) {
-    const variant = item.variantId
-      ? product.variants.id(item.variantId)
-      : null;
-    if (!variant) {
-      return res.status(404).json({
-        success: false,
-        message: "Variant is no longer available",
-      });
-    }
-    availableStock = variant.stock;
-  } else {
-    if (item.variantId) {
-      return res.status(400).json({
-        success: false,
-        message: "This product no longer has variants",
-      });
-    }
-    availableStock = product.stock;
-  }
-
-  if (quantity > availableStock) {
-    return res.status(400).json({
+  if (!variant || variant.isActive === false) {
+    return res.status(404).json({
       success: false,
-      message: `Only ${availableStock} items available`,
+      message: "Variant not found or inactive",
     });
   }
 
+  if (variant.stock < qty) {
+    return res.status(400).json({
+      success: false,
+      message: `Only ${variant.stock} items left in stock`,
+    });
+  }
 
-  item.quantity = quantity;
+  let cart = await Cart.findOne({ user: req.user.id });
+
+  if (!cart) {
+    cart = await Cart.create({
+      user: req.user.id,
+      items: [],
+    });
+  }
+
+  const existingItemIndex = cart.items.findIndex(
+    (item) =>
+      item.product.toString() === productId &&
+      item.variant.toString() === variantId
+  );
+
+  if (existingItemIndex > -1) {
+    const newQty = cart.items[existingItemIndex].quantity + qty;
+
+    if (newQty > variant.stock) {
+      return res.status(400).json({
+        success: false,
+        message: `Cannot add more. Only ${variant.stock} available`,
+      });
+    }
+
+    cart.items[existingItemIndex].quantity = newQty;
+    cart.items[existingItemIndex].price = variant.price;
+  } else {
+    cart.items.push({
+      product: productId,
+      variant: variantId,
+      quantity: qty,
+      price: variant.price,
+    });
+  }
 
   await cart.save();
 
-  return res.status(200).json({
+  res.status(200).json({
     success: true,
-    message: "Cart item updated successfully",
+    message: "Added to cart successfully",
     data: cart,
   });
 });
 
+export const updateCartItem = asyncHandler(async (req, res) => {
+  const { itemId } = req.params;
+  const { quantity } = req.body;
 
+  if (!isValidId(itemId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid cart item ID",
+    });
+  }
 
-export const deleteCartItem = asyncHandler(async (req, res) => {
-  const { id } = req.params;
+  const qty = Number(quantity);
 
-  const userId = req.user.userId;
+  if (!Number.isFinite(qty) || qty < 1) {
+    return res.status(400).json({
+      success: false,
+      message: "Quantity must be at least 1",
+    });
+  }
 
- 
-  const cart = await Cart.findOne({
-    customer: userId,
+  const cart = await Cart.findOne({ user: req.user.id });
+  if (!cart) {
+    return res.status(404).json({ success: false, message: "Cart not found" });
+  }
+
+  const item = cart.items.id(itemId);
+  if (!item) {
+    return res.status(404).json({ success: false, message: "Cart item not found" });
+  }
+
+  const product = await Product.findById(item.product);
+
+  if (!product || product.deletedAt || !product.isActive || !["approved", "published"].includes(product.status)) {
+    return res.status(400).json({
+      success: false,
+      message: "This product is no longer available",
+    });
+  }
+
+  const variant = product.variants.id(item.variant);
+
+  if (!variant || !variant.isActive) {
+    return res.status(400).json({
+      success: false,
+      message: "This variant is no longer available",
+    });
+  }
+
+  if (qty > variant.stock) {
+    return res.status(400).json({
+      success: false,
+      message: `Only ${variant.stock} items available`,
+    });
+  }
+
+  item.quantity = qty;
+  item.price = variant.price;
+
+  await cart.save();
+
+  res.status(200).json({
+    success: true,
+    message: "Cart updated",
+    data: cart,
   });
+});
+
+export const removeFromCart = asyncHandler(async (req, res) => {
+  const { itemId } = req.params;
+
+  if (!isValidId(itemId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid cart item ID",
+    });
+  }
+
+  const cart = await Cart.findOne({ user: req.user.id });
 
   if (!cart) {
     return res.status(404).json({
@@ -298,24 +291,33 @@ export const deleteCartItem = asyncHandler(async (req, res) => {
     });
   }
 
-
-  const item = cart.items.id(id);
-
-  if (!item) {
-    return res.status(404).json({
-      success: false,
-      message: "Item not found in cart",
-    });
-  }
-
-
-  item.deleteOne();
+  cart.items = cart.items.filter((item) => item._id.toString() !== itemId);
 
   await cart.save();
 
-  return res.status(200).json({
+  res.status(200).json({
     success: true,
     message: "Item removed from cart",
+    data: cart,
+  });
+});
+
+export const clearCart = asyncHandler(async (req, res) => {
+  const cart = await Cart.findOne({ user: req.user.id });
+
+  if (!cart) {
+    return res.status(404).json({
+      success: false,
+      message: "Cart not found",
+    });
+  }
+
+  cart.items = [];
+  await cart.save();
+
+  res.status(200).json({
+    success: true,
+    message: "Cart cleared",
     data: cart,
   });
 });
