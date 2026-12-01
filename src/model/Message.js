@@ -8,40 +8,29 @@ const messageSchema = new mongoose.Schema(
       required: true,
       index: true,
     },
-
     sender: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       required: true,
     },
-
-    receiver: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "User",
-      required: true,
-    },
-
     text: {
       type: String,
       required: true,
       trim: true,
+      maxlength: 2000,
     },
-
-    // Optional: remembers which product the message was about
-    product: {
+    productRef: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Product",
       default: null,
     },
-
-    read: {
+    isRead: {
       type: Boolean,
       default: false,
     },
   },
-  {
-    timestamps: true,
-  }
+  { timestamps: true }
 );
 
-export const Message = mongoose.model("Message", messageSchema);
+const Message = mongoose.model("Message", messageSchema);
+export default Message;

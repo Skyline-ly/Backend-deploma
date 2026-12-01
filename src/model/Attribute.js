@@ -7,79 +7,33 @@ const attributeSchema = new mongoose.Schema(
       required: true,
       trim: true,
     },
-
-    key: {
+    code: {
       type: String,
       required: true,
-      trim: true,
+      unique: true,
       lowercase: true,
+      trim: true,
     },
-
-    subCategory: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "Subcategory",
-      required: true,
-      index: true,
-    },
-
     inputType: {
       type: String,
-      enum: [
-        "text",
-        "number",
-        "select",
-        "multiselect",
-        "boolean",
-      ],
-      default: "text",
+      enum: ["text", "select", "color", "number"],
+      default: "select",
     },
-
-    options: [
-      {
-        type: String,
-        trim: true,
-      },
-    ],
-
-    isRequired: {
-      type: Boolean,
-      default: false,
+    options: {
+      type: [String],
+      default: [],
     },
-
-    isFilterable: {
-      type: Boolean,
-      default: false,
-    },
-
-    isVariant: {
-      type: Boolean,
-      default: false,
-    },
-
     isActive: {
       type: Boolean,
       default: true,
-      index: true,
     },
-
-    createdBy: {
-      type: mongoose.Schema.Types.ObjectId,
-      ref: "User",
-      required: true,
+    deletedAt: {
+      type: Date,
+      default: null,
     },
   },
-  {
-    timestamps: true,
-  }
+  { timestamps: true }
 );
 
-
-attributeSchema.index(
-  { subCategory: 1, key: 1 },
-  { unique: true }
-);
-
-export const Attribute = mongoose.model(
-  "Attribute",
-  attributeSchema
-);
+const Attributes = mongoose.model("Attributes", attributeSchema);
+export default Attributes;

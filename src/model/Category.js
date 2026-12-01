@@ -1,35 +1,43 @@
 import mongoose from "mongoose";
-import mongoosePaginate from 'mongoose-paginate-v2'
 
-const categorySchama=new mongoose.Schema(
+const categorySchema = new mongoose.Schema(
   {
     name: {
       type: String,
       required: true,
-      unique: true,
       trim: true,
     },
-
     image: {
       url: String,
       publicId: String,
     },
     createdBy: {
-    type: mongoose.Schema.Types.ObjectId,
-    ref: "User",
-    required: true,
-  },
-
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+    },
     isActive: {
       type: Boolean,
       default: true,
       index: true,
     },
+    deletedAt: {
+      type: Date,
+      default: null,
+      index: true,
+    },
   },
+  { timestamps: true }
+);
+
+
+categorySchema.index(
+  { name: 1 },
   {
-    timestamps: true,
+    unique: true,
+    partialFilterExpression: { deletedAt: null },
   }
 );
-categorySchama.plugin(mongoosePaginate)
 
-export const Category = mongoose.model("Category", categorySchama);
+const Category = mongoose.model("Category", categorySchema);
+export default Category;

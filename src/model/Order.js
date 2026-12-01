@@ -1,6 +1,4 @@
 import mongoose from "mongoose";
-import mongoosePaginate from "mongoose-paginate-v2";
-import { ORDER_STATUSES } from "../constants/orderStatus.js";
 
 const orderItemSchema = new mongoose.Schema(
   {
@@ -9,162 +7,251 @@ const orderItemSchema = new mongoose.Schema(
       ref: "Product",
       required: true,
     },
-
+    variant: {
+      type: mongoose.Schema.Types.ObjectId,
+      required: true,
+    },
     seller: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       required: true,
     },
-
-    variantId: {
-      type: mongoose.Schema.Types.ObjectId,
-      default: null,
-    },
-
-   
-    productName: {
+    name: {
       type: String,
       required: true,
       trim: true,
     },
-
-    variantAttributes: {
-      type: Map,
-      of: String,
-      default: {},
-    },
-
-    image: {
+    sku: {
       type: String,
-      default: null,
+      trim: true,
+      default: "",
     },
-
-    // Price at purchase time
-    price: {
-      type: Number,
-      required: true,
-      min: 0,
+    combinationKey: {
+      type: String,
+      trim: true,
+      default: "",
     },
-
     quantity: {
       type: Number,
       required: true,
       min: 1,
     },
-
-    subtotal: {
+    price: {
       type: Number,
       required: true,
       min: 0,
     },
+    total: {
+      type: Number,
+      required: true,
+      min: 0,
+    },
+    image: {
+      url: { type: String, default: "" },
+      publicId: { type: String, default: "" },
+    },
   },
+  { _id: false }
+);
+
+const paymentSchema = new mongoose.Schema(
   {
-    _id: true,
-  }
+    method: {
+      type: String,
+      enum: ["khqr"],
+      required: true,
+      default: "khqr",
+    },
+    status: {
+      type: String,
+      enum: [
+        "pending",
+        "paid",
+        "failed",
+        "expired",
+        "refund_pending",
+        "refunded",
+      ],
+      default: "pending",
+    },
+    fromAccount: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    toAccount: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    payerAccount: {
+      type: String,
+      default: "",
+    },
+    reference: {
+      type: String,
+      default: null,
+    },
+    transactionId: {
+      type: String,
+      default: null,
+    },
+    providerResponse: {
+      type: mongoose.Schema.Types.Mixed,
+      default: null,
+    },
+    paidAt: {
+      type: Date,
+      default: null,
+    },
+    refundedAt: {
+      type: Date,
+      default: null,
+    },
+  },
+  { _id: false }
 );
 
 const orderSchema = new mongoose.Schema(
   {
-    customer: {
+    orderNo: {
+      type: String,
+      unique: true,
+      index: true,
+    },
+    user: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",
       required: true,
       index: true,
     },
-
+    seller: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+      index: true,
+    },
     items: {
       type: [orderItemSchema],
       required: true,
-      validate: {
-        validator: function (items) {
-          return items.length > 0;
-        },
-        message: "Order must contain at least one item",
-      },
+      default: [],
+      validate: [(v) => v.length > 0, "At least one item is required"],
     },
-
+    shippingAddress: {
+      label: { type: String, default: "" },
+      recipientName: { type: String, required: true, trim: true },
+      phone: { type: String, required: true, trim: true },
+      street: { type: String, required: true, trim: true },
+      city: { type: String, trim: true, default: "" },
+      province: { type: String, required: true, trim: true },
+    },
+    deliveryCompany: {
+      companyId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "DeliveryCompany",
+        required: true,
+      },
+      name: { type: String, required: true },
+      fee: { type: Number, required: true, min: 0 },
+      estimatedDays: { type: String, default: "" },
+    },
+    trackingCode: {
+      type: String,
+      trim: true,
+      default: "",
+    },
+    note: {
+      type: String,
+      trim: true,
+      default: "",
+    },
     subtotal: {
       type: Number,
       required: true,
       min: 0,
     },
-
-    deliveryInfo: {
-      name: { type: String, trim: true, default: "" },
-      email: { type: String, trim: true, lowercase: true, default: "" },
-      phone: { type: String, trim: true },
-      address: { type: String, trim: true },
-      note: { type: String, trim: true, default: null },
+    shippingFee: {
+      type: Number,
+      default: 0,
+      min: 0,
     },
-
-    // Kept for previously placed pickup orders.
-    pickupInfo: {
-      location: { type: String, trim: true },
-      note: { type: String, trim: true, default: null },
+    tax: {
+      type: Number,
+      default: 0,
+      min: 0,
     },
-
+    discount: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
     totalAmount: {
       type: Number,
       required: true,
       min: 0,
     },
-
-    paymentMethod: {
-      type: String,
-      enum: ["COD", "PayWay"],
-      default: "COD",
-    },
-
-    paymentStatus: {
-      type: String,
-      enum: ["Pending", "Paid", "Failed", "Cancelled"],
-      default: "Pending",
-      index: true,
-    },
-
-    stockDeducted: {
-      type: Boolean,
-      default: false,
-    },
-
     status: {
       type: String,
-      enum: ORDER_STATUSES,
+      enum: [
+        "Pending",
+        "Paid",
+        "Confirmed",
+        "Processing",
+        "Ready for Pickup",
+        "Picked Up",
+        "Completed",
+        "Cancelled",
+      ],
       default: "Pending",
       index: true,
     },
-
-    cancelledAt: {
+    payment: {
+      type: paymentSchema,
+      default: () => ({ method: "khqr" }),
+    },
+    deliveryProof: {
+      url: { type: String, default: "" },
+      publicId: { type: String, default: "" },
+    },
+    payoutStatus: {
+      type: String,
+      enum: ["not_ready", "ready_for_payout", "paid"],
+      default: "not_ready",
+    },
+    payoutPaidAt: {
       type: Date,
       default: null,
     },
-
-    cancellationReason: {
+    qrCode: {
       type: String,
-      trim: true,
       default: null,
     },
-
-    completedAt: {
+    qrMd5: {
+      type: String,
+      default: null,
+      index: true,
+    },
+    qrExpiration: {
+      type: Date,
+      default: null,
+    },
+    paidAt: {
+      type: Date,
+      default: null,
+    },
+    confirmedAt: {
       type: Date,
       default: null,
     },
   },
-  {
-    timestamps: true,
-  }
+  { timestamps: true }
 );
 
-orderSchema.index({
-  customer: 1,
-  createdAt: -1,
+orderSchema.pre("save", function () {
+  if (!this.orderNo) {
+    this.orderNo = `ORD-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+  }
 });
 
-orderSchema.index({
-  status: 1,
-  createdAt: -1,
-});
-
-orderSchema.plugin(mongoosePaginate);
-
-export const Order = mongoose.model("Order", orderSchema);
+const Order = mongoose.model("Order", orderSchema);
+export default Order;

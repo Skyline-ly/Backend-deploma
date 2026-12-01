@@ -1,97 +1,134 @@
-
 import mongoose from "mongoose";
-import mongoosePaginate from "mongoose-paginate-v2";
+
+const addressSchema = new mongoose.Schema(
+  {
+    label: { type: String, trim: true, default: "Home" },
+    recipientName: { type: String, required: true, trim: true },
+    phone: { type: String, required: true, trim: true },
+    street: { type: String, required: true, trim: true },
+    city: { type: String, trim: true, default: "" },
+    province: { type: String, required: true, trim: true },
+    isDefault: { type: Boolean, default: false },
+  },
+  { _id: true, timestamps: true }
+);
 
 const userSchema = new mongoose.Schema(
   {
-    name: {
+    username: {
       type: String,
       required: true,
+      unique: true,
       trim: true,
-      maxlength: 100,
+      lowercase: true,
     },
-
     email: {
       type: String,
       required: true,
       unique: true,
       lowercase: true,
       trim: true,
-      maxlength: 254,
     },
-
     password: {
       type: String,
       required: true,
       select: false,
     },
-
-    role: {
-      type: String,
-      enum: ["customer", "seller", "admin"],
-      default: "customer",
-      index: true,
-    },
-
     phone: {
       type: String,
       trim: true,
+      default: null,
     },
-
     avatar: {
-      url: String,
-      publicId: String,
+      url: { type: String, trim: true, default: "" },
+      publicId: { type: String, trim: true, default: "" },
     },
-
     sellerStatus: {
       type: String,
       enum: ["none", "pending", "approved", "rejected", "suspended"],
       default: "none",
-      index: true,
+    },
+    role: {
+      type: String,
+      enum: ["admin", "seller", "customer"],
+      default: "customer",
+      required: true,
+    },
+    enabledDeliveries: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "DeliveryCompany",
+      },
+    ],
+    addresses: {
+      type: [addressSchema],
+      default: [],
     },
 
-    refreshToken: {
+    isVerified: {
+      type: Boolean,
+      default: false,
+    },
+    emailOtpHash: {
       type: String,
+      default: null,
       select: false,
     },
-    sellerApplication: {
-  shopName: {
-    type: String,
-    trim: true,
-    maxlength: 100,
-  },
+    emailOtpExpiresAt: {
+      type: Date,
+      default: null,
+      select: false,
+    },
+    emailOtpAttempts: {
+      type: Number,
+      default: 0,
+      select: false,
+    },
+    emailLoginChallengeHash: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    emailLoginChallengeExpiresAt: {
+      type: Date,
+      default: null,
+      select: false,
+    },
+    sellerBankInfo: {
+      bankName: { type: String, trim: true, default: "" },
+      accountNumber: { type: String, trim: true, default: "" },
+      accountName: { type: String, trim: true, default: "" },
+    },
 
-  shopLocation: {
-    type: String,
-    trim: true,
-  },
 
-  cardId: {
-    type: String,
-    trim: true,
-  },
-
-  idCardPhoto: {
-    url: String,
-    publicId: String,
-  },
-
-  submittedAt: {
-    type: Date,
-  },
-},
-
-    isActive: {
-      type: Boolean,
-      default: true,
-      index: true,
+    resetOtpHash: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    resetOtpExpiresAt: {
+      type: Date,
+      default: null,
+      select: false,
+    },
+    resetOtpAttempts: {
+      type: Number,
+      default: 0,
+      select: false,
     },
   },
-  {
-    timestamps: true,
-  }
+  { timestamps: true }
 );
 
-userSchema.plugin(mongoosePaginate);
+userSchema.virtual("sellerApplications", {
+  ref: "SellerApplication",
+  localField: "_id",
+  foreignField: "user",
+  justOne: false,
+});
 
-export const User = mongoose.model("User", userSchema);
+userSchema.set("toJSON", { virtuals: true });
+userSchema.set("toObject", { virtuals: true });
+
+const User = mongoose.model("User", userSchema);
+export default User;
