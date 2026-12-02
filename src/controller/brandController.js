@@ -4,7 +4,7 @@ import Brand from "../model/brand.js";
 
 
 export const getPublicBrands = asyncHandler(async (req, res) => {
-  const filter = { isActive: true };
+  const filter = { isActive: true, deletedAt: null };
   if (req.query.productType && mongoose.isValidObjectId(req.query.productType)) {
     filter.$or = [
       { productType: req.query.productType },
@@ -21,7 +21,11 @@ export const getPublicBrands = asyncHandler(async (req, res) => {
 
 
 export const getAllBrandsAdmin = asyncHandler(async (req, res) => {
-  const brands = await Brand.find()
+  const filter =
+    req.query.showTrash === "true"
+      ? { deletedAt: { $ne: null } }
+      : { deletedAt: null };
+  const brands = await Brand.find(filter)
     .populate("productType", "name")
     .sort("-createdAt");
 
@@ -67,7 +71,10 @@ export const createBrand = asyncHandler(async (req, res) => {
 
 export const updateBrand = asyncHandler(async (req, res) => {
   const { name, productType, specFields, isActive } = req.body;
-  const brand = await Brand.findById(req.params.id);
+  const brand = await Brand.findOne({
+    _id: req.params.id,
+    deletedAt: null,
+  });
 
   if (!brand) {
     return res.status(404).json({ success: false, message: "Brand not found" });
@@ -92,9 +99,36 @@ export const updateBrand = asyncHandler(async (req, res) => {
 
 
 export const deleteBrand = asyncHandler(async (req, res) => {
-  const brand = await Brand.findByIdAndDelete(req.params.id);
+  const brand = await Brand.findOneAndUpdate(
+    { _id: req.params.id, deletedAt: null },
+    { $set: { isActive: false, deletedAt: new Date() } },
+    { returnDocument: "after" }
+  );
   if (!brand) {
     return res.status(404).json({ success: false, message: "Brand not found" });
   }
-  res.status(200).json({ success: true, message: "Brand deleted" });
+  res.status(200).json({
+    success: true,
+    message: "Brand moved to trash",
+    data: brand,
+  });
+});
+
+export const restoreBrand = asyncHandler(async (req, res) => {
+  const brand = await Brand.findOneAndUpdate(
+    { _id: req.params.id, deletedAt: { $ne: null } },
+    { $set: { isActive: true, deletedAt: null } },
+    { returnDocument: "after" }
+  );
+  if (!brand) {
+    return res.status(404).json({
+      success: false,
+      message: "Trashed brand not found",
+    });
+  }
+  res.status(200).json({
+    success: true,
+    message: "Brand restored successfully",
+    data: brand,
+  });
 });
