@@ -2,6 +2,7 @@ import asyncHandler from "express-async-handler";
 import mongoose from "mongoose";
 import Cart from "../model/cart.js";
 import Product from "../model/product.js";
+import { getVariantImage } from "../util/productImage.js";
 
 const isValidId = (id) => mongoose.isValidObjectId(id);
 
@@ -44,36 +45,7 @@ export const getMyCart = asyncHandler(async (req, res) => {
       continue;
     }
 
-    let itemImage = variant.image?.url ? variant.image : null;
-
-    if (!itemImage && product.options?.length) {
-      for (const opt of product.options) {
-        const comboMatch = (variant.combination || []).find(
-          (c) => String(c.attribute) === String(opt.attribute)
-        );
-
-        if (comboMatch) {
-          const valObj = (opt.values || []).find(
-            (v) => v.value === comboMatch.value && v.image?.url
-          );
-
-          if (valObj) {
-            itemImage = valObj.image;
-            break;
-          }
-        }
-      }
-    }
-
-    if (!itemImage && product.options?.length) {
-      for (const opt of product.options) {
-        const firstImg = (opt.values || []).find((v) => v.image?.url);
-        if (firstImg) {
-          itemImage = firstImg.image;
-          break;
-        }
-      }
-    }
+    const itemImage = getVariantImage(product, variant);
 
     const itemTotal = Number(variant.price) * Number(item.quantity);
     totalItems += item.quantity;
