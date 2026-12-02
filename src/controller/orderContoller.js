@@ -6,6 +6,7 @@ import Product from "../model/product.js";
 import User from "../model/user.js";
 import DeliveryCompany from "../model/delivery.js";
 import { buildDateRange } from "../util/query.js";
+import { getVariantImage } from "../util/productImage.js";
 
 const isValidId = (id) => mongoose.isValidObjectId(id);
 
@@ -114,7 +115,7 @@ export const createOrderFromCart = asyncHandler(async (req, res) => {
       quantity: item.quantity,
       price: variant.price,
       total: itemTotal,
-      image: variant.image || { url: "", publicId: "" },
+      image: getVariantImage(product, variant) || { url: "", publicId: "" },
     });
   }
 
@@ -171,7 +172,23 @@ export const getMyOrders = asyncHandler(async (req, res) => {
 
   const orders = await Order.find(filter)
     .populate("seller", "username email")
+    .populate({ path: "items.product", select: "options variants" })
     .sort("-createdAt");
+
+  for (const order of orders) {
+    for (const item of order.items || []) {
+      const product = item.product;
+      if (product && !item.image?.url) {
+        const variant = product.variants?.find(
+          (entry) => String(entry._id) === String(item.variant)
+        );
+        const image = getVariantImage(product, variant);
+        if (image?.url) item.image = image;
+      }
+
+      if (product?._id) item.product = product._id;
+    }
+  }
 
   res.status(200).json({ success: true, data: orders });
 });
