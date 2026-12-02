@@ -1,6 +1,7 @@
 import asyncHandler from "express-async-handler";
 import mongoose from "mongoose";
 import Conversation from "../model/conversation.js";
+import Message from "../model/message.js";
 import User from "../model/user.js";
 
 export const startOrGetConversation = asyncHandler(async (req, res) => {
