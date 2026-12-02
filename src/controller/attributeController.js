@@ -3,7 +3,7 @@ import mongoose from "mongoose";
 import Attributes from "../model/attribute.js";
 import ProductType from "../model/productType.js";
 import { createSlug } from "../util/variantHelper.js";
-import { buildDateRange,isAllowedSort } from "../util/query.js";
+import { buildDateRange, isAllowedSort } from "../util/query.js";
 
 const sanitizeOptions = (options) => {
   if (!Array.isArray(options)) return [];
@@ -218,7 +218,7 @@ export const softDeleteAttribute = asyncHandler(async (req, res) => {
   const attribute = await Attributes.findOneAndUpdate(
     { _id: id, deletedAt: null },
     { isActive: false, deletedAt: new Date() },
-    { new: true }
+    { returnDocument: "after" }
   );
 
   if (!attribute) {
