@@ -21,6 +21,7 @@ import orderRoute from "./src/route/orderRoute.js";
 import paymentRoute from "./src/route/paymentRoute.js";
 import chatRoute from "./src/route/chatRoute.js";
 import dashboardRoute from "./src/route/dashBoardRoute.js";
+import wishlistRoute from "./src/route/wishlistRoute.js";
 
 
 
@@ -79,6 +80,7 @@ app.use("/api/order", orderRoute);
 app.use("/api/payment", paymentRoute);
 app.use("/api/chat", chatRoute);
 app.use("/api/dashboard", dashboardRoute);
+app.use('/api/wishlist',wishlistRoute)
 
 
 app.use((req, res) => {
