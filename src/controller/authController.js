@@ -1,6 +1,6 @@
 import asyncHandler from "express-async-handler";
 import User from "../model/user.js";
-import Session from "../model/Session.js";
+import Session from "../model/session.js";
 import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
