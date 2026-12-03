@@ -17,6 +17,7 @@ const PRIVATE_FIELDS =
 const PUBLIC_STATUSES = ["approved", "published"];
 const LIVE_STATUSES = ["approved", "published"];
 const EDITABLE_FIRST_STATUSES = ["draft", "rejected"];
+const NEW_ARRIVAL_WINDOW_MS = 2 * 24 * 60 * 60 * 1000;
 
 const isLive = (product) => LIVE_STATUSES.includes(product.status);
 
@@ -1269,6 +1270,12 @@ export const getAllProducts = asyncHandler(async (req, res) => {
   query.status = { $in: PUBLIC_STATUSES };
   query.deletedAt = null;
   query.isActive = true;
+
+  if (req.query.newArrivalsOnly === "true") {
+    query.createdAt = {
+      $gte: new Date(Date.now() - NEW_ARRIVAL_WINDOW_MS),
+    };
+  }
 
   const { minPrice, maxPrice } = req.query;
   if (minPrice !== undefined && Number.isFinite(Number(minPrice))) {
