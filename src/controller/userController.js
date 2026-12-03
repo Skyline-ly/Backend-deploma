@@ -1,5 +1,6 @@
 import asyncHandler from "express-async-handler";
 import bcrypt from "bcrypt";
+import mongoose from "mongoose";
 import SellerApplication from "../model/sellerApplication.js";
 import SellerTemplate from "../model/sellerTemplate.js";
 import User from "../model/user.js";
@@ -545,6 +546,63 @@ export const getMyProfile = asyncHandler(async (req, res) => {
   return res.status(200).json({
     success: true,
     data: user,
+  });
+});
+
+export const getPublicSellerProfile = asyncHandler(async (req, res) => {
+  const { sellerId } = req.params;
+
+  if (!mongoose.isValidObjectId(sellerId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid seller ID",
+    });
+  }
+
+  const seller = await User.findOne({
+    _id: sellerId,
+    role: "seller",
+    sellerStatus: "approved",
+  })
+    .select("username avatar.url createdAt")
+    .lean();
+
+  if (!seller) {
+    return res.status(404).json({
+      success: false,
+      message: "Seller not found",
+    });
+  }
+
+  const [application, totalProducts] = await Promise.all([
+    SellerApplication.findOne({
+      user: seller._id,
+      status: "approved",
+    })
+      .sort("-createdAt")
+      .select("businessName businessAddress businessProvince businessPhone")
+      .lean(),
+    Product.countDocuments({
+      seller: seller._id,
+      status: { $in: ["approved", "published"] },
+      deletedAt: null,
+      isActive: true,
+    }),
+  ]);
+
+  res.status(200).json({
+    success: true,
+    data: {
+      _id: seller._id,
+      username: seller.username,
+      avatarUrl: seller.avatar?.url || "",
+      memberSince: seller.createdAt,
+      shopName: application?.businessName || `${seller.username}'s Shop`,
+      businessAddress: application?.businessAddress || "",
+      businessProvince: application?.businessProvince || "",
+      businessPhone: application?.businessPhone || "",
+      totalProducts,
+    },
   });
 });
 

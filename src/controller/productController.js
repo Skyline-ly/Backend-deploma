@@ -1261,12 +1261,26 @@ export const getAllProducts = asyncHandler(async (req, res) => {
     defaultSort: "-createdAt",
   });
 
+  const { sellerId } = req.query;
+  if (sellerId && !mongoose.isValidObjectId(sellerId)) {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid seller ID",
+    });
+  }
+
   const approvedSellerIds = await User.find({
     role: "seller",
     sellerStatus: "approved",
   }).distinct("_id");
 
-  query.seller = { $in: approvedSellerIds };
+  if (sellerId) {
+    query.seller = approvedSellerIds.find(
+      (id) => id.toString() === sellerId
+    ) || { $in: [] };
+  } else {
+    query.seller = { $in: approvedSellerIds };
+  }
   query.status = { $in: PUBLIC_STATUSES };
   query.deletedAt = null;
   query.isActive = true;
