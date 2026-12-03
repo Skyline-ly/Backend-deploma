@@ -1,6 +1,5 @@
 import asyncHandler from "express-async-handler";
 import bcrypt from "bcrypt";
-
 import SellerApplication from "../model/sellerApplication.js";
 import SellerTemplate from "../model/sellerTemplate.js";
 import User from "../model/user.js";
