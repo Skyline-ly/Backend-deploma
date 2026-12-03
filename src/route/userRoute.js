@@ -12,6 +12,7 @@ import {
   unrejectSellerApplication,
   getSellerApplicationById,
   getMyProfile,
+  getPublicSellerProfile,
   getMySellerApplication,
   updateMySellerLocation,
   updateMyProfile,
@@ -29,6 +30,7 @@ import upload from "../middleware/upload.js";
 
 const userRoute = express.Router();
 
+userRoute.get("/public-sellers/:sellerId", getPublicSellerProfile);
 userRoute.get("/seller-template", verifyToken, getSellerTemplate);
 userRoute.post(
   "/seller-template",
