@@ -7,7 +7,7 @@ import {
   updateBrand,
   deleteBrand,
   restoreBrand,
-} from "../controller/BrandController.js"
+} from "../controller/brandController.js"
 import { verifyToken } from "../middleware/verifyToken.js";
 import authorizeRoles from "../middleware/roleVerify.js";
 
