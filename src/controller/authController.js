@@ -66,20 +66,24 @@ function isValidEmailLoginChallenge(user, challengeToken) {
 }
 
 const setRefreshCookie = (res, refreshToken) => {
+  const isProduction = process.env.NODE_ENV === "production";
+
   res.cookie("refreshToken", refreshToken, {
     httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "strict",
+    secure: isProduction,
+    sameSite: isProduction ? "none" : "lax",
     path: "/",
     maxAge: REFRESH_MAX_AGE,
   });
 };
 
 const clearRefreshCookie = (res) => {
+  const isProduction = process.env.NODE_ENV === "production";
+
   res.clearCookie("refreshToken", {
     httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: "strict",
+    secure: isProduction,
+    sameSite: isProduction ? "none" : "lax",
     path: "/",
   });
 };
@@ -119,7 +123,7 @@ async function issueOtpEmail(user, purpose) {
   const hash = await bcrypt.hash(otp, 10);
   const expiresAt = new Date(Date.now() + OTP_EXPIRES_MS);
 
-  if (purpose === "verify") {
+  if (purpose === "verify") {ƒ
     user.emailOtpHash = hash;
     user.emailOtpExpiresAt = expiresAt;
     user.emailOtpAttempts = 0;
