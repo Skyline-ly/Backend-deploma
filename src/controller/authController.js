@@ -123,7 +123,7 @@ async function issueOtpEmail(user, purpose) {
   const hash = await bcrypt.hash(otp, 10);
   const expiresAt = new Date(Date.now() + OTP_EXPIRES_MS);
 
-  if (purpose === "verify") {ƒ
+  if (purpose === "verify") {
     user.emailOtpHash = hash;
     user.emailOtpExpiresAt = expiresAt;
     user.emailOtpAttempts = 0;
