@@ -17,7 +17,7 @@ const PRIVATE_FIELDS =
 const PUBLIC_STATUSES = ["approved", "published"];
 const LIVE_STATUSES = ["approved", "published"];
 const EDITABLE_FIRST_STATUSES = ["draft", "rejected"];
-const NEW_ARRIVAL_WINDOW_MS = 2 * 24 * 60 * 60 * 1000;
+const NEW_ARRIVAL_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 const isLive = (product) => LIVE_STATUSES.includes(product.status);
 
