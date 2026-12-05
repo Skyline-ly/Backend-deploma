@@ -92,19 +92,35 @@ export const sellerApply = asyncHandler(async (req, res) => {
     accountName,
   } = req.body;
 
+  const requiredTextFields = [
+    businessName,
+    businessAddress,
+    businessProvince,
+    businessPhone,
+    bankName,
+    accountNumber,
+    accountName,
+  ];
+
   if (
-    !businessName?.trim() ||
-    !businessAddress?.trim() ||
-    !businessProvince?.trim() ||
-    !businessPhone?.trim() ||
-    !bankName?.trim() ||
-    !accountNumber?.trim() ||
-    !accountName?.trim()
+    requiredTextFields.some(
+      (value) => typeof value !== "string" || !value.trim()
+    )
   ) {
     return res.status(400).json({
       success: false,
       message:
         "Business name, address, province, phone, bank name, account number, and account name are required",
+    });
+  }
+
+  if (
+    !/^\d+$/.test(businessPhone.trim()) ||
+    !/^\d+$/.test(accountNumber.trim())
+  ) {
+    return res.status(400).json({
+      success: false,
+      message: "Business phone and bank account number must contain digits only",
     });
   }
 
